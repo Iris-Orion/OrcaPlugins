@@ -77,7 +77,15 @@ export interface BridgeConfig {
   pid?: number
 }
 
-export interface HitRect {
+export interface WorkArea {
+  x: number
+  y: number
+  width: number
+  height: number
+  scaleFactor: number
+}
+
+export interface LogicalBounds {
   x: number
   y: number
   width: number
@@ -88,7 +96,7 @@ export type OrientationLock = 'auto' | 'horizontal' | 'vertical'
 export type EffectiveOrientation = 'horizontal' | 'vertical'
 
 export interface CapsuleLayoutState {
-  x: number
-  y: number
+  anchorX: number
+  anchorY: number
   orientationLock: OrientationLock
 }

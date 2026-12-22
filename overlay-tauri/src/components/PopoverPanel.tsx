@@ -2,6 +2,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import {
   Alert02Icon,
   BotIcon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   Clock01Icon,
   GitBranchIcon,
@@ -11,8 +12,7 @@ import {
   Terminal,
 } from '@hugeicons/core-free-icons'
 import { useState } from 'react'
-import { GlassActionButton, GlassBadge, GlassButton } from '@/components/liquid-glass'
-import { GlassPopoverDescription, GlassPopoverTitle } from '@/components/liquid-glass/glass-popover'
+import { GlassActionButton, GlassBadge, GlassButton, GlassCard } from '@/components/liquid-glass'
 import { formatRelativeTime } from '@/lib/layout'
 import { NIPPON_COLORS } from '@/lib/nippon-colors'
 import type { AgentItem, BridgeSnapshot } from '@/types'
@@ -24,6 +24,7 @@ interface PopoverPanelProps {
   onFocusAgent: (workspaceId: string | null, terminalId: string | null) => Promise<void>
   onAnswerBotItem: (itemNumber: number, selectedOption: string) => Promise<void>
   onToggleMute: () => Promise<void>
+  onClose: () => void
 }
 
 function agentBadgeMeta(state: AgentItem['state']): { label: string; color: string; bg: string } {
@@ -68,6 +69,7 @@ export function PopoverPanel({
   onFocusAgent,
   onAnswerBotItem,
   onToggleMute,
+  onClose,
 }: PopoverPanelProps) {
   const [answeringKey, setAnsweringKey] = useState<string | null>(null)
 
@@ -85,38 +87,51 @@ export function PopoverPanel({
     snapshot.failedAutomations.length === 0
 
   return (
-    <div className="flex max-h-[70vh] flex-col gap-3 text-white">
+    <GlassCard
+      tint={0.72}
+      blur={14}
+      className="flex max-h-[368px] w-[352px] flex-col gap-3 rounded-[24px] border border-white/15 bg-neutral-950/76 p-3.5 text-white shadow-2xl"
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <GlassPopoverTitle className="flex items-center gap-2 px-0 text-[15px] font-semibold text-white">
+          <div className="flex items-center gap-2 text-[14px] font-semibold tracking-tight text-white">
             <span>Orca 通知中心</span>
             {snapshot.muted && (
-              <GlassBadge
-                className="border-white/15 bg-white/10 text-[11px] text-[#E9B36D]"
-              >
+              <GlassBadge className="border-white/15 bg-white/10 text-[11px] text-[#E9B36D]">
                 静音
               </GlassBadge>
             )}
-          </GlassPopoverTitle>
-          <GlassPopoverDescription className="mt-0.5 px-0 text-xs text-white/65">
+          </div>
+          <p className="mt-0.5 mb-0 text-[11.5px] text-white/65">
             {connected
               ? `运行 ${snapshot.counts.working} · 待处理 ${snapshot.counts.waiting} · 失败 ${snapshot.counts.failures}`
               : '正在等待 Orca 插件桥接连接…'}
-          </GlassPopoverDescription>
+          </p>
         </div>
 
-        <GlassButton
-          size="sm"
-          pull={false}
-          aria-label={snapshot.muted ? '取消静音' : '静音弹窗'}
-          className="w-8 !px-0"
-          onClick={() => onToggleMute()}
-        >
-          <HugeiconsIcon
-            icon={snapshot.muted ? NotificationOff01Icon : Notification01Icon}
-            className="size-3.5"
-          />
-        </GlassButton>
+        <div className="flex items-center gap-1.5">
+          <GlassButton
+            size="sm"
+            pull={false}
+            aria-label={snapshot.muted ? '取消静音' : '静音弹窗'}
+            className="w-8 !px-0"
+            onClick={() => onToggleMute()}
+          >
+            <HugeiconsIcon
+              icon={snapshot.muted ? NotificationOff01Icon : Notification01Icon}
+              className="size-3.5"
+            />
+          </GlassButton>
+          <GlassButton
+            size="sm"
+            pull={false}
+            aria-label="收起面板"
+            className="w-8 !px-0"
+            onClick={onClose}
+          >
+            <HugeiconsIcon icon={Cancel01Icon} className="size-3.5" />
+          </GlassButton>
+        </div>
       </div>
 
       <div className="flex flex-col gap-2.5 overflow-y-auto pr-0.5">
@@ -309,6 +324,6 @@ export function PopoverPanel({
           </div>
         )}
       </div>
-    </div>
+    </GlassCard>
   )
 }

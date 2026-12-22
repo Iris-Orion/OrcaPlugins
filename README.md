@@ -4,8 +4,8 @@ Global Windows desktop notification overlay for Orca coding agents, bot `needs-y
 
 ## Modules
 
-- `orca-plugin/`: Orca Manifest v2 `trusted-worker` bridge plugin (`id: "liquid-notify"`) with a `127.0.0.1` authenticated HTTP + SSE bridge, status bar keepalive item, workspace/agent event aggregation, bot `needs-you` and automation polling, and overlay lifecycle management.
-- `overlay-tauri/`: Tauri v2 + React 19 + Tailwind CSS v4 + Liquid Glass UI v3.4 transparent frameless desktop overlay with `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` + `WM_MOUSEACTIVATE` non-focus-stealing behavior, Win32 30ms selective click-through hit-testing, draggable horizontal/vertical auto-orienting capsule with idle micro-dot mode, NIPPON COLORS status tinting, and `GlassToaster(gather={false})` critical alerts.
+- `orca-plugin/`: Orca Manifest v2 `trusted-worker` bridge plugin (`id: "liquid-notify"`) with a `127.0.0.1` authenticated HTTP + SSE bridge, default-`Off` on-demand status bar toggle (`Liquid Notify: Off` -> `Starting...` -> `On`), 4s invisible handshake + circuit breaker (never auto-restarts on failure), and bundled `resources\bin\orca.exe` CLI resolution with `ELECTRON_RUN_AS_NODE` stripped.
+- `overlay-tauri/`: Tauri v2 + React 19 + Tailwind CSS v4 + Liquid Glass UI v3.4 strictly bounded small transparent window (`<= 400x480` logical px, single-window inward growth from outer corner, `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` + `WM_MOUSEACTIVATE -> MA_NOACTIVATE`, zero full-screen overlay, zero click-through polling), system tray menu, right-click context menu, `Ctrl+Shift+Alt+Q` global emergency exit hotkey, `GlassToaster(gather={false})`, and hidden `--smoke-test` offline self-check.
 
 ## Verification
 
@@ -22,10 +22,9 @@ orca plugin inspect . --json
 ```powershell
 cd overlay-tauri
 npx tsc --noEmit
-npm run build
-cd src-tauri
-cargo test
-cargo build --release
+cd src-tauri; cargo test; cd ..
+npx tauri build --no-bundle
+.\src-tauri\target\release\orca-liquid-overlay.exe --smoke-test
 ```
 
 ## Loading in Orca

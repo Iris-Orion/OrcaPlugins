@@ -24,8 +24,12 @@
     ],
     "commands": [
       {
+        "id": "liquidNotify.toggleOverlay",
+        "title": "Liquid Notify: Toggle Desktop Overlay"
+      },
+      {
         "id": "liquidNotify.toggleMute",
-        "title": "Liquid Notify: Toggle Mute"
+        "title": "Liquid Notify: Toggle Toast Mute"
       },
       {
         "id": "liquidNotify.resetPosition",
@@ -35,10 +39,10 @@
     "statusBarItems": [
       {
         "id": "liquid-notify-status",
-        "text": "Liquid Notify",
+        "text": "Liquid Notify: Off",
         "icon": "bell",
-        "tooltip": "Toggle Liquid Glass notification mute (use command palette to reset capsule position)",
-        "command": "liquidNotify.toggleMute"
+        "tooltip": "Click to start or stop Liquid Glass desktop overlay (Ctrl+Shift+Alt+Q to force quit)",
+        "command": "liquidNotify.toggleOverlay"
       }
     ]
   }

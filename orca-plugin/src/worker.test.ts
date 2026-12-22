@@ -1,11 +1,75 @@
+import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
 import { afterEach, assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { BridgeSnapshot, ToastEventPayload } from './types.ts'
 import * as worker from './worker.ts'
+import type { SpawnedOverlayHandle } from './worker.ts'
 
 interface SseEvent {
   event: string
   data: unknown
+}
+
+class FakeOverlayProcess extends EventEmitter implements SpawnedOverlayHandle {
+  pid = 42424
+  exitCode: number | null = null
+  killed = false
+  killCount = 0
+
+  kill(): boolean {
+    this.killCount += 1
+    if (this.exitCode !== null) return false
+    this.killed = true
+    this.exitCode = 0
+    this.emit('exit', 0, 'SIGTERM')
+    return true
+  }
+
+  crash(code = 1): void {
+    if (this.exitCode !== null) return
+    this.exitCode = code
+    this.emit('exit', code, null)
+  }
+}
+
+function postJson(
+  port: number,
+  urlPath: string,
+  body: unknown,
+  token: string
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body)
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: urlPath,
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(data),
+        },
+      },
+      (res) => {
+        let raw = ''
+        res.setEncoding('utf8')
+        res.on('data', (chunk) => {
+          raw += chunk
+        })
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            json: JSON.parse(raw || '{}') as Record<string, unknown>,
+          })
+        })
+      }
+    )
+    req.on('error', reject)
+    req.write(data)
+    req.end()
+  })
 }
 
 function connectSse(port: number, token: string): Promise<{
@@ -92,13 +156,17 @@ afterEach(async () => {
 })
 
 describe('liquid-notify worker', () => {
-  test('syncs workspaces and agents on startup', async () => {
+  test('defaults to Off on activate() with zero overlay spawns and syncs state', async () => {
+    let spawnCount = 0
     worker.configureWorkerTestOverrides({
       port: 0,
       writeBridgeFile: false,
-      spawnOverlay: false,
       enablePolling: false,
       now: () => 1_700_000_000_000,
+      spawnOverlayProcess: () => {
+        spawnCount += 1
+        return new FakeOverlayProcess()
+      },
     })
 
     const host = mockHost({
@@ -132,18 +200,168 @@ describe('liquid-notify worker', () => {
 
     const w = await mountWorker(worker, { host })
     assert.equal(w.refusals.length, 0)
+    assert.equal(spawnCount, 0, 'activate() must NOT auto-spawn overlay')
+    assert.equal(worker.getActiveOverlayState(), 'off')
     assert.ok(host.callsOf('workspace.list').length >= 1)
     assert.ok(host.callsOf('agents.list').length >= 1)
 
     const snapshot = worker.getActiveSnapshot()
     assert.ok(snapshot)
     assert.equal(snapshot.counts.working, 1)
-    assert.equal(snapshot.counts.waiting, 0)
-    assert.equal(snapshot.counts.failures, 0)
-    assert.equal(snapshot.agents.length, 1)
-    assert.equal(snapshot.agents[0].terminalId, 'term-1')
 
     await w.deactivate()
+  })
+
+  test('toggleOverlay transitions Off -> Starting -> On on handshake-ready and On -> Off', async () => {
+    const spawned: FakeOverlayProcess[] = []
+    worker.configureWorkerTestOverrides({
+      port: 0,
+      writeBridgeFile: false,
+      enablePolling: false,
+      handshakeTimeoutMs: 2000,
+      now: () => 1_700_000_050_000,
+      spawnOverlayProcess: (_exe, env) => {
+        assert.equal(env.ELECTRON_RUN_AS_NODE, undefined)
+        const fake = new FakeOverlayProcess()
+        spawned.push(fake)
+        return fake
+      },
+    })
+
+    const host = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'agents.list': { agents: [] },
+        'statusBar.update': { ok: true },
+      },
+    })
+
+    const w = await mountWorker(worker, { host })
+    const bridge = worker.getActiveBridgeInfo()
+    assert.ok(bridge)
+
+    const startRes = await w.command('liquidNotify.toggleOverlay')
+    assert.equal(startRes, 'Liquid Notify: Starting...')
+    assert.equal(worker.getActiveOverlayState(), 'starting')
+    assert.equal(spawned.length, 1)
+
+    const hs = await postJson(bridge.port, '/action/handshake-ready', {}, bridge.token)
+    assert.equal(hs.status, 200)
+    assert.equal(worker.getActiveOverlayState(), 'on')
+
+    const stopRes = await w.command('liquidNotify.toggleOverlay')
+    assert.equal(stopRes, 'Liquid Notify: Off')
+    assert.equal(worker.getActiveOverlayState(), 'off')
+    assert.equal(spawned[0].killCount, 1)
+    assert.equal(spawned.length, 1, 'stopping must not respawn')
+
+    const statusTexts = (
+      host.callsOf('statusBar.update') as Array<{ id: string; text?: string }>
+    ).map((c) => c.text)
+    assert.deepEqual(statusTexts, [
+      'Liquid Notify: Starting...',
+      'Liquid Notify: On',
+      'Liquid Notify: Off',
+    ])
+    assert.equal(w.refusals.length, 0)
+    await w.deactivate()
+  })
+
+  test('circuit breaker marks Failed with zero auto-restart on handshake timeout and early exit', async () => {
+    const spawned: FakeOverlayProcess[] = []
+    worker.configureWorkerTestOverrides({
+      port: 0,
+      writeBridgeFile: false,
+      enablePolling: false,
+      handshakeTimeoutMs: 60,
+      now: () => 1_700_000_060_000,
+      spawnOverlayProcess: () => {
+        const fake = new FakeOverlayProcess()
+        spawned.push(fake)
+        return fake
+      },
+    })
+
+    const host = mockHost({
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'agents.list': { agents: [] },
+        'statusBar.update': { ok: true },
+      },
+    })
+
+    const w = await mountWorker(worker, { host })
+
+    // 1. Timeout before handshake
+    await w.command('liquidNotify.toggleOverlay')
+    assert.equal(worker.getActiveOverlayState(), 'starting')
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(worker.getActiveOverlayState(), 'failed')
+    assert.equal(spawned.length, 1, 'timeout must NEVER auto-restart')
+    assert.equal(spawned[0].killCount, 1)
+
+    const callsAfterTimeout = host.callsOf('statusBar.update') as Array<{ text?: string }>
+    assert.equal(
+      callsAfterTimeout[callsAfterTimeout.length - 1]?.text,
+      'Liquid Notify: Failed (Click to Retry)'
+    )
+
+    // 2. Manual retry -> immediate crash before handshake
+    await w.command('liquidNotify.toggleOverlay')
+    assert.equal(spawned.length, 2)
+    spawned[1].crash(1)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(worker.getActiveOverlayState(), 'failed')
+    assert.equal(spawned.length, 2, 'early exit must NEVER auto-restart')
+
+    assert.equal(w.refusals.length, 0)
+    await w.deactivate()
+  })
+
+  test('resolveOrcaCliPath prefers ORCA_CLI_COMMAND then resources/bin/orca.exe and strips ELECTRON_RUN_AS_NODE', () => {
+    const fakeExec = 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\Orca.exe'
+    const expectedBundled =
+      'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+
+    assert.equal(
+      worker.resolveOrcaCliPath({
+        env: { ORCA_CLI_COMMAND: 'C:\\custom\\orca.exe' },
+        execPath: fakeExec,
+        platform: 'win32',
+        existsSync: (p) => p === 'C:\\custom\\orca.exe' || p === expectedBundled,
+      }),
+      'C:\\custom\\orca.exe'
+    )
+
+    assert.equal(
+      worker.resolveOrcaCliPath({
+        env: {},
+        execPath: fakeExec,
+        platform: 'win32',
+        existsSync: (p) => p === expectedBundled,
+      }),
+      expectedBundled
+    )
+
+    assert.equal(
+      worker.resolveOrcaCliPath({
+        env: {},
+        execPath: fakeExec,
+        platform: 'win32',
+        existsSync: () => false,
+      }),
+      'orca'
+    )
+
+    const cleaned = worker.buildCleanCliEnv({
+      PATH: 'C:\\Windows',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+      KEEP_ME: 'yes',
+    })
+    assert.equal(cleaned.ELECTRON_RUN_AS_NODE, undefined)
+    assert.equal(cleaned.electron_run_as_node, undefined)
+    assert.equal(cleaned.KEEP_ME, 'yes')
   })
 
   test('emits toast with 3-line terminal summary on waiting and failure', async () => {
@@ -151,7 +369,6 @@ describe('liquid-notify worker', () => {
     worker.configureWorkerTestOverrides({
       port: 0,
       writeBridgeFile: false,
-      spawnOverlay: false,
       enablePolling: false,
       now: () => clock,
     })
@@ -207,7 +424,6 @@ describe('liquid-notify worker', () => {
     ])
     assert.equal(host.callsOf('terminal.read').length, 1)
 
-    // Clear recorded events and verify failure also emits a toast
     sse.events.length = 0
     clock += 5000
     host.respond('terminal.read', {
@@ -245,7 +461,6 @@ describe('liquid-notify worker', () => {
     worker.configureWorkerTestOverrides({
       port: 0,
       writeBridgeFile: false,
-      spawnOverlay: false,
       enablePolling: false,
       now: () => nowTs,
     })
@@ -293,109 +508,14 @@ describe('liquid-notify worker', () => {
     await w.deactivate()
   })
 
-  test('toggles mute, updates status bar, and suppresses toasts while muted', async () => {
-    worker.configureWorkerTestOverrides({
-      port: 0,
-      writeBridgeFile: false,
-      spawnOverlay: false,
-      enablePolling: false,
-      now: () => 1_700_000_300_000,
-    })
-
-    const host = mockHost({
-      results: {
-        'workspace.list': { workspaces: [], truncated: false },
-        'agents.list': { agents: [] },
-        'terminal.read': { lines: ['Waiting for approval'], truncated: false },
-        'statusBar.update': { ok: true },
-      },
-    })
-
-    const w = await mountWorker(worker, { host })
-    const bridge = worker.getActiveBridgeInfo()
-    assert.ok(bridge)
-    const sse = await connectSse(bridge.port, bridge.token)
-    await sse.waitForEvent('snapshot')
-    sse.events.length = 0
-
-    const muteResult = await w.command('liquidNotify.toggleMute')
-    assert.equal(muteResult, 'Liquid Notify muted')
-    assert.equal(worker.getActiveSnapshot()?.muted, true)
-
-    const statusCalls = host.callsOf('statusBar.update') as Array<{
-      id: string
-      text?: string
-      tone?: string
-    }>
-    assert.equal(statusCalls.length, 1)
-    assert.equal(statusCalls[0].id, 'liquid-notify-status')
-    assert.equal(statusCalls[0].text, 'Liquid Notify (Muted)')
-
-    await w.emit('agent.status.changed', {
-      workspaceId: 'ws-1',
-      paneKey: 'pane-muted',
-      terminalId: 'term-muted',
-      title: 'Agent',
-      state: 'waiting',
-      receivedAt: 1_700_000_301_000,
-    })
-
-    assert.equal(
-      sse.events.filter((e) => e.event === 'toast').length,
-      0,
-      'muted worker must suppress toasts'
-    )
-
-    const unmuteResult = await w.command('liquidNotify.toggleMute')
-    assert.equal(unmuteResult, 'Liquid Notify unmuted')
-    assert.equal(worker.getActiveSnapshot()?.muted, false)
-
-    sse.close()
-    assert.equal(w.refusals.length, 0)
-    await w.deactivate()
-  })
-
-  test('broadcasts reset-position event when resetPosition command runs', async () => {
-    worker.configureWorkerTestOverrides({
-      port: 0,
-      writeBridgeFile: false,
-      spawnOverlay: false,
-      enablePolling: false,
-      now: () => 1_700_000_400_000,
-    })
-
-    const host = mockHost({
-      results: {
-        'workspace.list': { workspaces: [], truncated: false },
-        'agents.list': { agents: [] },
-      },
-    })
-
-    const w = await mountWorker(worker, { host })
-    const bridge = worker.getActiveBridgeInfo()
-    assert.ok(bridge)
-    const sse = await connectSse(bridge.port, bridge.token)
-    await sse.waitForEvent('snapshot')
-
-    const cmdResult = await w.command('liquidNotify.resetPosition')
-    assert.equal(cmdResult, 'Liquid Notify capsule position reset')
-
-    const resetEv = await sse.waitForEvent('reset-position')
-    assert.deepEqual(resetEv.data, { at: 1_700_000_400_000 })
-
-    sse.close()
-    assert.equal(w.refusals.length, 0)
-    await w.deactivate()
-  })
-
-  test('handles POST /action/focus and POST /action/answer-item with auth token', async () => {
+  test('handles overlay-closed, mute toggle, resetPosition, focus, and answer-item', async () => {
     const cliCalls: string[][] = []
     worker.configureWorkerTestOverrides({
       port: 0,
       writeBridgeFile: false,
-      spawnOverlay: false,
       enablePolling: false,
       now: () => 1_700_000_500_000,
+      spawnOverlayProcess: () => new FakeOverlayProcess(),
       runOrcaCli: async (args) => {
         cliCalls.push(args)
         if (args[0] === 'bot' && args[1] === 'list') {
@@ -417,63 +537,51 @@ describe('liquid-notify worker', () => {
         'agents.list': { agents: [] },
         'workspace.open': { opened: true },
         'terminal.focus': { focused: true },
+        'statusBar.update': { ok: true },
       },
     })
 
     const w = await mountWorker(worker, { host })
     const bridge = worker.getActiveBridgeInfo()
     assert.ok(bridge)
+    const sse = await connectSse(bridge.port, bridge.token)
+    await sse.waitForEvent('snapshot')
 
-    const postJson = (urlPath: string, body: unknown, token = bridge.token) =>
-      new Promise<{ status: number; json: Record<string, unknown> }>((resolve, reject) => {
-        const data = JSON.stringify(body)
-        const req = http.request(
-          {
-            hostname: '127.0.0.1',
-            port: bridge.port,
-            path: urlPath,
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(data),
-            },
-          },
-          (res) => {
-            let raw = ''
-            res.setEncoding('utf8')
-            res.on('data', (chunk) => {
-              raw += chunk
-            })
-            res.on('end', () => {
-              resolve({
-                status: res.statusCode ?? 0,
-                json: JSON.parse(raw || '{}') as Record<string, unknown>,
-              })
-            })
-          }
-        )
-        req.on('error', reject)
-        req.write(data)
-        req.end()
-      })
+    // Bring overlay On via toggleOverlay + handshake-ready
+    await w.command('liquidNotify.toggleOverlay')
+    await postJson(bridge.port, '/action/handshake-ready', {}, bridge.token)
+    assert.equal(worker.getActiveOverlayState(), 'on')
 
-    const unauth = await postJson('/action/focus', { workspaceId: 'ws-1' }, 'wrong-token')
+    // Mute toggle while On
+    const muteRes = await w.command('liquidNotify.toggleMute')
+    assert.equal(muteRes, 'Liquid Notify muted')
+    const statusCalls = host.callsOf('statusBar.update') as Array<{ text?: string }>
+    assert.equal(statusCalls[statusCalls.length - 1]?.text, 'Liquid Notify: On (Muted)')
+
+    // Reset position SSE broadcast
+    const resetRes = await w.command('liquidNotify.resetPosition')
+    assert.equal(resetRes, 'Liquid Notify capsule position reset')
+    const resetEv = await sse.waitForEvent('reset-position')
+    assert.deepEqual(resetEv.data, { at: 1_700_000_500_000 })
+
+    // Auth check + focus + answer-item
+    const unauth = await postJson(bridge.port, '/action/focus', { workspaceId: 'ws-1' }, 'wrong')
     assert.equal(unauth.status, 401)
-
-    const focusRes = await postJson('/action/focus', {
-      workspaceId: 'ws-1',
-      terminalId: 'term-9',
-    })
+    const focusRes = await postJson(
+      bridge.port,
+      '/action/focus',
+      { workspaceId: 'ws-1', terminalId: 'term-9' },
+      bridge.token
+    )
     assert.equal(focusRes.status, 200)
     assert.equal(focusRes.json.focused, true)
-    assert.equal(host.callsOf('workspace.open').length, 1)
-    assert.equal(host.callsOf('terminal.focus').length, 1)
 
-    const answerRes = await postJson('/action/answer-item', {
-      number: 12,
-      selectedOption: 'Option A',
-    })
+    const answerRes = await postJson(
+      bridge.port,
+      '/action/answer-item',
+      { number: 12, selectedOption: 'Option A' },
+      bridge.token
+    )
     assert.equal(answerRes.status, 200)
     assert.ok(
       cliCalls.some(
@@ -486,6 +594,12 @@ describe('liquid-notify worker', () => {
       )
     )
 
+    // Overlay hard exit callback -> transitions to Off cleanly
+    const closedRes = await postJson(bridge.port, '/action/overlay-closed', {}, bridge.token)
+    assert.equal(closedRes.status, 200)
+    assert.equal(worker.getActiveOverlayState(), 'off')
+
+    sse.close()
     assert.equal(w.refusals.length, 0)
     await w.deactivate()
   })

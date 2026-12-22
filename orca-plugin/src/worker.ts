@@ -22,19 +22,35 @@ const execFileAsync = promisify(execFile)
 const DEFAULT_PORT = 47831
 const MAX_PORT_ATTEMPTS = 10
 const SUCCESS_TINT_MS = 8000
+const HANDSHAKE_TIMEOUT_MS = 4000
 const BOT_POLL_INTERVAL_MS = 10_000
 const AUTOMATION_POLL_INTERVAL_MS = 15_000
 const SSE_KEEPALIVE_MS = 20_000
+const STATUS_BAR_ITEM_ID = 'liquid-notify-status'
 const DEFAULT_OVERLAY_EXE =
   'C:\\dev\\orca-liquid-notify\\overlay-tauri\\src-tauri\\target\\release\\orca-liquid-overlay.exe'
+
+export type OverlayLifecycleState = 'off' | 'starting' | 'on' | 'failed'
+
+export interface SpawnedOverlayHandle {
+  pid?: number
+  readonly exitCode: number | null
+  readonly killed: boolean
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
+}
 
 export interface WorkerRuntimeOverrides {
   port?: number
   writeBridgeFile?: boolean
-  spawnOverlay?: boolean
   enablePolling?: boolean
+  handshakeTimeoutMs?: number
   now?: () => number
   runOrcaCli?: (args: string[]) => Promise<string>
+  spawnOverlayProcess?: (
+    exePath: string,
+    env: NodeJS.ProcessEnv
+  ) => SpawnedOverlayHandle | null
 }
 
 interface ActiveSession {
@@ -47,7 +63,11 @@ interface ActiveSession {
   sseClients: Set<http.ServerResponse>
   disposables: Disposable[]
   timers: NodeJS.Timeout[]
-  overlayChild: ChildProcess | null
+  overlayState: OverlayLifecycleState
+  overlayChild: SpawnedOverlayHandle | null
+  handshakeTimer: NodeJS.Timeout | null
+  handshakeTimeoutMs: number
+  cleanCloseRequested: boolean
   muted: boolean
   recentSuccessUntil: number
   workspaces: Map<string, WorkspaceSummary>
@@ -62,6 +82,10 @@ interface ActiveSession {
   activeWorkspaceId: string | null
   now: () => number
   runOrcaCli: (args: string[]) => Promise<string>
+  spawnOverlayProcess: (
+    exePath: string,
+    env: NodeJS.ProcessEnv
+  ) => SpawnedOverlayHandle | null
   disposed: boolean
 }
 
@@ -82,6 +106,56 @@ export function getActiveSnapshot(): BridgeSnapshot | null {
   return buildSnapshot(activeSession)
 }
 
+export function getActiveOverlayState(): OverlayLifecycleState | null {
+  return activeSession ? activeSession.overlayState : null
+}
+
+export interface ResolveOrcaCliOptions {
+  env?: NodeJS.ProcessEnv
+  execPath?: string
+  platform?: NodeJS.Platform
+  existsSync?: (target: string) => boolean
+}
+
+/**
+ * Resolves the real Orca CLI executable instead of Electron's Orca.exe when running
+ * inside a trusted-worker with ELECTRON_RUN_AS_NODE=1.
+ */
+export function resolveOrcaCliPath(options?: ResolveOrcaCliOptions): string {
+  const env = options?.env ?? process.env
+  const execPath = options?.execPath ?? process.execPath
+  const platform = options?.platform ?? process.platform
+  const exists = options?.existsSync ?? fs.existsSync
+
+  const configured = env.ORCA_CLI_COMMAND?.trim()
+  if (configured && exists(configured)) {
+    return configured
+  }
+
+  const binName = platform === 'win32' ? 'orca.exe' : 'orca'
+  const bundledCli = path.join(path.dirname(execPath), 'resources', 'bin', binName)
+  if (exists(bundledCli)) {
+    return bundledCli
+  }
+
+  return 'orca'
+}
+
+/**
+ * Clones process.env and strips ELECTRON_RUN_AS_NODE so spawned Orca CLI commands
+ * never boot Electron in Node mode.
+ */
+export function buildCleanCliEnv(sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const cleaned: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') continue
+    if (value !== undefined) {
+      cleaned[key] = value
+    }
+  }
+  return cleaned
+}
+
 function getBridgeFilePath(): string {
   const localAppData =
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
@@ -89,12 +163,31 @@ function getBridgeFilePath(): string {
 }
 
 async function defaultRunOrcaCli(args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('orca', args, {
+  const cliPath = resolveOrcaCliPath()
+  const { stdout } = await execFileAsync(cliPath, args, {
     windowsHide: true,
     timeout: 8000,
     maxBuffer: 4 * 1024 * 1024,
+    env: buildCleanCliEnv(process.env),
   })
   return stdout
+}
+
+function defaultSpawnOverlayProcess(
+  exePath: string,
+  env: NodeJS.ProcessEnv
+): SpawnedOverlayHandle | null {
+  if (!fs.existsSync(exePath)) {
+    return null
+  }
+  const child: ChildProcess = spawn(exePath, [], {
+    windowsHide: true,
+    detached: false,
+    stdio: 'ignore',
+    env,
+  })
+  child.unref()
+  return child
 }
 
 function parseJsonSafe(raw: string): Record<string, unknown> | null {
@@ -163,6 +256,184 @@ function broadcastSnapshot(session: ActiveSession): void {
 function emitToast(session: ActiveSession, payload: ToastEventPayload): void {
   if (session.muted) return
   broadcastSse(session, 'toast', payload)
+}
+
+async function updateStatusBar(
+  session: ActiveSession,
+  text: string,
+  tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+): Promise<void> {
+  if (session.disposed) return
+  try {
+    await session.orca.host.call('statusBar.update', {
+      id: STATUS_BAR_ITEM_ID,
+      text,
+      tone,
+    })
+  } catch (err) {
+    session.orca.log(`statusBar.update failed: ${String(err)}`)
+  }
+}
+
+function formatOnStatusText(muted: boolean): string {
+  return muted ? 'Liquid Notify: On (Muted)' : 'Liquid Notify: On'
+}
+
+function clearHandshakeTimer(session: ActiveSession): void {
+  if (session.handshakeTimer) {
+    clearTimeout(session.handshakeTimer)
+    session.handshakeTimer = null
+  }
+}
+
+async function terminateOverlayChild(child: SpawnedOverlayHandle | null): Promise<void> {
+  if (!child || child.exitCode !== null || child.killed) return
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', () => resolve())
+  })
+  const waitGraceful = new Promise<void>((resolve) => setTimeout(resolve, 350))
+  await Promise.race([exited, waitGraceful])
+
+  if (child.exitCode === null && !child.killed) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Ignore if already exited.
+    }
+  }
+
+  const waitForce = new Promise<void>((resolve) => setTimeout(resolve, 900))
+  await Promise.race([exited, waitForce])
+
+  if (child.exitCode === null && !child.killed) {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // Ignore if already exited.
+    }
+  }
+}
+
+async function failOverlayLaunch(session: ActiveSession, reason: string): Promise<void> {
+  if (session.disposed) return
+  clearHandshakeTimer(session)
+  const child = session.overlayChild
+  session.overlayChild = null
+  session.overlayState = 'failed'
+  session.orca.log(`Overlay launch failed (${reason}); circuit breaker open (no auto-restart)`)
+  if (child && child.exitCode === null && !child.killed) {
+    try {
+      child.kill('SIGTERM')
+    } catch {
+      // Ignore if already exited.
+    }
+  }
+  await updateStatusBar(session, 'Liquid Notify: Failed (Click to Retry)', 'danger')
+}
+
+async function startOverlayOnDemand(session: ActiveSession): Promise<string> {
+  clearHandshakeTimer(session)
+  session.cleanCloseRequested = false
+  session.overlayState = 'starting'
+  await updateStatusBar(session, 'Liquid Notify: Starting...', 'accent')
+
+  const exePath = process.env.ORCA_LIQUID_OVERLAY_EXE || DEFAULT_OVERLAY_EXE
+  const childEnv: NodeJS.ProcessEnv = {
+    ...buildCleanCliEnv(process.env),
+    ORCA_LIQUID_BRIDGE_PORT: String(session.port),
+    ORCA_LIQUID_BRIDGE_TOKEN: session.token,
+    ORCA_LIQUID_BRIDGE_FILE: session.bridgeFilePath,
+  }
+
+  let child: SpawnedOverlayHandle | null = null
+  try {
+    child = session.spawnOverlayProcess(exePath, childEnv)
+  } catch (err) {
+    await failOverlayLaunch(session, `spawn threw: ${String(err)}`)
+    return 'Liquid Notify: Failed (Click to Retry)'
+  }
+
+  if (!child) {
+    await failOverlayLaunch(session, `binary not found at ${exePath}`)
+    return 'Liquid Notify: Failed (Click to Retry)'
+  }
+
+  session.overlayChild = child
+  session.orca.log(`Started overlay child (pid ${child.pid ?? 'unknown'}); awaiting handshake`)
+
+  child.once('exit', (code) => {
+    if (session.overlayChild !== child) {
+      return
+    }
+    session.overlayChild = null
+    clearHandshakeTimer(session)
+    if (session.disposed) return
+
+    if (session.overlayState === 'starting') {
+      void failOverlayLaunch(session, `exited before handshake (code=${code ?? 'null'})`)
+      return
+    }
+
+    if (session.cleanCloseRequested || session.overlayState === 'off' || code === 0) {
+      session.cleanCloseRequested = false
+      session.overlayState = 'off'
+      void updateStatusBar(session, 'Liquid Notify: Off', 'neutral')
+      return
+    }
+
+    session.overlayState = 'failed'
+    session.orca.log(`Overlay exited unexpectedly (code=${code ?? 'null'}); not respawning`)
+    void updateStatusBar(session, 'Liquid Notify: Stopped (Click to Launch)', 'warning')
+  })
+
+  session.handshakeTimer = setTimeout(() => {
+    if (session.overlayState === 'starting') {
+      void failOverlayLaunch(session, `handshake timed out after ${session.handshakeTimeoutMs}ms`)
+    }
+  }, session.handshakeTimeoutMs)
+  if (typeof session.handshakeTimer.unref === 'function') {
+    session.handshakeTimer.unref()
+  }
+
+  return 'Liquid Notify: Starting...'
+}
+
+async function stopOverlay(session: ActiveSession): Promise<string> {
+  clearHandshakeTimer(session)
+  session.cleanCloseRequested = true
+  session.overlayState = 'off'
+  broadcastSse(session, 'shutdown', { reason: 'toggle-off', at: session.now() })
+  const child = session.overlayChild
+  session.overlayChild = null
+  await terminateOverlayChild(child)
+  await updateStatusBar(session, 'Liquid Notify: Off', 'neutral')
+  return 'Liquid Notify: Off'
+}
+
+async function toggleOverlay(session: ActiveSession): Promise<string> {
+  if (session.overlayState === 'on' || session.overlayState === 'starting') {
+    return stopOverlay(session)
+  }
+  return startOverlayOnDemand(session)
+}
+
+async function handleHandshakeReady(session: ActiveSession): Promise<void> {
+  clearHandshakeTimer(session)
+  session.cleanCloseRequested = false
+  session.overlayState = 'on'
+  await updateStatusBar(
+    session,
+    formatOnStatusText(session.muted),
+    session.muted ? 'warning' : 'success'
+  )
+  broadcastSnapshot(session)
+}
+
+async function handleOverlayClosed(session: ActiveSession): Promise<void> {
+  clearHandshakeTimer(session)
+  session.cleanCloseRequested = true
+  session.overlayState = 'off'
+  await updateStatusBar(session, 'Liquid Notify: Off', 'neutral')
 }
 
 function resolveWorkspace(
@@ -354,7 +625,12 @@ function extractNeedsYouItems(items: RawBotItem[], botName: string): BotNeedsYou
     const options = rawOptions
       .map((opt) => {
         if (typeof opt === 'string') return opt
-        if (opt && typeof opt === 'object' && 'label' in opt && typeof (opt as { label?: unknown }).label === 'string') {
+        if (
+          opt &&
+          typeof opt === 'object' &&
+          'label' in opt &&
+          typeof (opt as { label?: unknown }).label === 'string'
+        ) {
           return (opt as { label: string }).label
         }
         return ''
@@ -551,14 +827,18 @@ async function pollAutomations(session: ActiveSession): Promise<void> {
 
 async function setMuted(session: ActiveSession, nextMuted: boolean): Promise<boolean> {
   session.muted = nextMuted
-  try {
-    await session.orca.host.call('statusBar.update', {
-      id: 'liquid-notify-status',
-      text: session.muted ? 'Liquid Notify (Muted)' : 'Liquid Notify',
-      tone: session.muted ? 'warning' : 'neutral',
-    })
-  } catch (err) {
-    session.orca.log(`statusBar.update failed: ${String(err)}`)
+  if (session.overlayState === 'on') {
+    await updateStatusBar(
+      session,
+      formatOnStatusText(session.muted),
+      session.muted ? 'warning' : 'success'
+    )
+  } else if (session.overlayState === 'off') {
+    await updateStatusBar(
+      session,
+      session.muted ? 'Liquid Notify: Off (Muted)' : 'Liquid Notify: Off',
+      session.muted ? 'warning' : 'neutral'
+    )
   }
   broadcastSnapshot(session)
   return session.muted
@@ -635,7 +915,12 @@ async function startBridgeServer(
     const pathname = urlObj.pathname
 
     if (req.method === 'GET' && pathname === '/health') {
-      sendJson(res, 200, { ok: true, pid: process.pid, port: session.port })
+      sendJson(res, 200, {
+        ok: true,
+        pid: process.pid,
+        port: session.port,
+        overlayState: session.overlayState,
+      })
       return
     }
 
@@ -655,6 +940,32 @@ async function startBridgeServer(
       req.on('close', () => {
         session.sseClients.delete(res)
       })
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/action/handshake-ready') {
+      void (async () => {
+        try {
+          await readJsonBody(req)
+          await handleHandshakeReady(session)
+          sendJson(res, 200, { ok: true, state: session.overlayState })
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err) })
+        }
+      })()
+      return
+    }
+
+    if (req.method === 'POST' && pathname === '/action/overlay-closed') {
+      void (async () => {
+        try {
+          await readJsonBody(req)
+          await handleOverlayClosed(session)
+          sendJson(res, 200, { ok: true, state: session.overlayState })
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err) })
+        }
+      })()
       return
     }
 
@@ -800,66 +1111,6 @@ function removeBridgeConnectionFile(filePath: string, expectedToken: string): vo
   }
 }
 
-function spawnOverlayIfPresent(session: ActiveSession): void {
-  if (session.sseClients.size > 0 || session.overlayChild) return
-  const exePath = process.env.ORCA_LIQUID_OVERLAY_EXE || DEFAULT_OVERLAY_EXE
-  if (!fs.existsSync(exePath)) {
-    session.orca.log(`Overlay binary not found at ${exePath}; waiting for manual launch`)
-    return
-  }
-  try {
-    const child = spawn(exePath, [], {
-      windowsHide: true,
-      detached: false,
-      stdio: 'ignore',
-      env: {
-        ...process.env,
-        ORCA_LIQUID_BRIDGE_PORT: String(session.port),
-        ORCA_LIQUID_BRIDGE_TOKEN: session.token,
-        ORCA_LIQUID_BRIDGE_FILE: session.bridgeFilePath,
-      },
-    })
-    child.unref()
-    child.once('exit', () => {
-      if (session.overlayChild === child) {
-        session.overlayChild = null
-      }
-    })
-    session.overlayChild = child
-    session.orca.log(`Spawned Liquid Glass overlay (pid ${child.pid ?? 'unknown'})`)
-  } catch (err) {
-    session.orca.log(`Failed to spawn overlay: ${String(err)}`)
-  }
-}
-
-async function terminateOverlayChild(child: ChildProcess | null): Promise<void> {
-  if (!child || child.exitCode !== null || child.killed) return
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve())
-  })
-  const waitGraceful = new Promise<void>((resolve) => setTimeout(resolve, 350))
-  await Promise.race([exited, waitGraceful])
-
-  if (child.exitCode === null && !child.killed) {
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // Ignore if already exited.
-    }
-  }
-
-  const waitForce = new Promise<void>((resolve) => setTimeout(resolve, 900))
-  await Promise.race([exited, waitForce])
-
-  if (child.exitCode === null && !child.killed) {
-    try {
-      child.kill('SIGKILL')
-    } catch {
-      // Ignore if already exited.
-    }
-  }
-}
-
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeSession) {
     await deactivate()
@@ -882,7 +1133,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     sseClients: new Set(),
     disposables: [],
     timers: [],
+    overlayState: 'off',
     overlayChild: null,
+    handshakeTimer: null,
+    handshakeTimeoutMs: overrides?.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+    cleanCloseRequested: false,
     muted: false,
     recentSuccessUntil: 0,
     workspaces: new Map(),
@@ -897,6 +1152,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activeWorkspaceId: null,
     now: overrides?.now ?? (() => Date.now()),
     runOrcaCli: overrides?.runOrcaCli ?? defaultRunOrcaCli,
+    spawnOverlayProcess: overrides?.spawnOverlayProcess ?? defaultSpawnOverlayProcess,
     disposed: false,
   }
   activeSession = session
@@ -928,6 +1184,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
     orca.events.on('workspace.removed', async () => {
       await syncWorkspacesAndAgents(session)
+    }),
+    orca.commands.register('liquidNotify.toggleOverlay', async () => {
+      return toggleOverlay(session)
     }),
     orca.commands.register('liquidNotify.toggleMute', async () => {
       const next = await setMuted(session, !session.muted)
@@ -972,12 +1231,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     session.timers.push(botTimer, autoTimer, keepaliveTimer)
   }
 
-  const shouldSpawn = overrides?.spawnOverlay ?? true
-  if (shouldSpawn) {
-    spawnOverlayIfPresent(session)
-  }
-
-  orca.log(`Liquid Glass Notify bridge listening on 127.0.0.1:${session.port}`)
+  // Default Off on startup: never auto-spawn overlay until user clicks the status bar toggle.
+  orca.log(`Liquid Glass Notify bridge standby on 127.0.0.1:${session.port} (overlay default Off)`)
 }
 
 export async function deactivate(): Promise<void> {
@@ -985,6 +1240,8 @@ export async function deactivate(): Promise<void> {
   if (!session) return
   activeSession = null
   session.disposed = true
+
+  clearHandshakeTimer(session)
 
   for (const timer of session.timers) {
     clearInterval(timer)
@@ -1000,6 +1257,7 @@ export async function deactivate(): Promise<void> {
   }
   session.disposables = []
 
+  session.cleanCloseRequested = true
   broadcastSse(session, 'shutdown', { reason: 'deactivate', at: session.now() })
 
   for (const res of session.sseClients) {

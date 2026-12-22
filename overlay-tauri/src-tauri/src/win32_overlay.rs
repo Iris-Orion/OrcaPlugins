@@ -3,19 +3,27 @@ use std::ffi::c_void;
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
+        Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+        },
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::{
-            EnumWindows, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST,
-            MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+            EnumWindows, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+            IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, MSG,
+            SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_RESTORE, WM_HOTKEY, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         },
     },
 };
+
+#[cfg(target_os = "windows")]
+const EMERGENCY_HOTKEY_ID: i32 = 1;
+#[cfg(target_os = "windows")]
+const VK_Q: u32 = 0x51;
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn no_activate_subclass_proc(
@@ -56,8 +64,7 @@ pub fn configure_no_activate_overlay(hwnd_raw: *mut c_void) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn position_to_primary_work_area(hwnd_raw: *mut c_void) -> Option<(i32, i32, i32, i32)> {
-    let hwnd = hwnd_raw as HWND;
+pub fn get_primary_work_area_physical() -> Option<(i32, i32, i32, i32)> {
     unsafe {
         let mut rect = RECT {
             left: 0,
@@ -76,38 +83,62 @@ pub fn position_to_primary_work_area(hwnd_raw: *mut c_void) -> Option<(i32, i32,
         }
         let width = (rect.right - rect.left).max(320);
         let height = (rect.bottom - rect.top).max(240);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            rect.left,
-            rect.top,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
         Some((rect.left, rect.top, width, height))
     }
 }
 
+/// Atomically moves and resizes the small overlay HWND via a single Win32 `SetWindowPos` call
+/// with `SWP_NOACTIVATE` (optionally showing without activating when `show` is true).
 #[cfg(target_os = "windows")]
-pub fn cursor_pos_relative_to_window(hwnd_raw: *mut c_void) -> Option<(i32, i32)> {
+pub fn set_window_bounds_atomic(
+    hwnd_raw: *mut c_void,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    show: bool,
+) -> bool {
     let hwnd = hwnd_raw as HWND;
+    let flags = if show {
+        SWP_NOACTIVATE | SWP_SHOWWINDOW
+    } else {
+        SWP_NOACTIVATE
+    };
     unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 {
-            return None;
-        }
-        let mut wr = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        if GetWindowRect(hwnd, &mut wr) == 0 {
-            return None;
-        }
-        Some((pt.x - wr.left, pt.y - wr.top))
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            phys_x,
+            phys_y,
+            phys_w.max(1),
+            phys_h.max(1),
+            flags,
+        ) != 0
     }
+}
+
+/// Registers system-wide `Ctrl+Shift+Alt+Q` on a lightweight dedicated thread and runs `on_trigger`
+/// when pressed from any focused application.
+#[cfg(target_os = "windows")]
+pub fn spawn_emergency_hotkey_thread<F>(on_trigger: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::spawn(move || unsafe {
+        let modifiers = MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT;
+        if RegisterHotKey(std::ptr::null_mut(), EMERGENCY_HOTKEY_ID, modifiers, VK_Q) == 0 {
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY && msg.wParam as i32 == EMERGENCY_HOTKEY_ID {
+                let _ = UnregisterHotKey(std::ptr::null_mut(), EMERGENCY_HOTKEY_ID);
+                on_trigger();
+                break;
+            }
+        }
+        let _ = UnregisterHotKey(std::ptr::null_mut(), EMERGENCY_HOTKEY_ID);
+    });
 }
 
 #[cfg(target_os = "windows")]

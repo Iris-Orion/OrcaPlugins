@@ -55,9 +55,10 @@ export function isIdleMicroDot(
   snapshot: BridgeSnapshot,
   now: number,
   popoverOpen: boolean,
-  contextMenuOpen: boolean
+  contextMenuOpen: boolean,
+  activeToastCount: number
 ): boolean {
-  if (popoverOpen || contextMenuOpen) return false
+  if (popoverOpen || contextMenuOpen || activeToastCount > 0) return false
   return (
     snapshot.counts.working === 0 &&
     snapshot.counts.waiting === 0 &&

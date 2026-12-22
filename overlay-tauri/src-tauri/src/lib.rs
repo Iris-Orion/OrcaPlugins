@@ -1,51 +1,33 @@
-pub mod hit_test;
+pub mod window_bounds;
 mod win32_overlay;
 
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use hit_test::{should_capture_cursor, HitRect};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use window_bounds::{clamp_bounds_to_work_area, logical_to_physical, LogicalBounds, WorkArea};
 
-const HIT_PADDING_PX: f64 = 6.0;
-const HIT_TICK_MS: u64 = 30;
+const SMOKE_TEST_TIMEOUT_MS: u64 = 4000;
+const HANDSHAKE_SHOW_TIMEOUT_MS: u64 = 3500;
+const BRIDGE_CLOSE_TIMEOUT_MS: u64 = 200;
 
-#[derive(Default)]
-struct HitTestState {
-    rects: Vec<HitRect>,
-    dragging: bool,
+struct LaunchState {
+    smoke_test: bool,
+    frontend_ready: Arc<AtomicBool>,
 }
-
-struct SharedHitState(Arc<Mutex<HitTestState>>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BridgeConfig {
     port: u16,
     token: String,
     pid: Option<u32>,
-}
-
-#[tauri::command]
-fn update_hit_rects(
-    state: State<'_, SharedHitState>,
-    rects: Vec<HitRect>,
-    dragging: Option<bool>,
-) {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.rects = rects;
-        if let Some(d) = dragging {
-            guard.dragging = d;
-        }
-    }
-}
-
-#[tauri::command]
-fn set_dragging(state: State<'_, SharedHitState>, dragging: bool) {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.dragging = dragging;
-    }
 }
 
 fn bridge_config_path() -> Option<PathBuf> {
@@ -59,18 +41,7 @@ fn bridge_config_path() -> Option<PathBuf> {
         .map(|base| PathBuf::from(base).join("orca-liquid-notify").join("bridge.json"))
 }
 
-#[tauri::command]
-fn read_bridge_config() -> Option<BridgeConfig> {
-    if let Some(path) = bridge_config_path() {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(cfg) = serde_json::from_str::<BridgeConfig>(&raw) {
-                if cfg.port > 0 && !cfg.token.is_empty() {
-                    return Some(cfg);
-                }
-            }
-        }
-    }
-
+fn load_bridge_config() -> Option<BridgeConfig> {
     if let (Ok(port_str), Ok(token)) = (
         std::env::var("ORCA_LIQUID_BRIDGE_PORT"),
         std::env::var("ORCA_LIQUID_BRIDGE_TOKEN"),
@@ -86,7 +57,169 @@ fn read_bridge_config() -> Option<BridgeConfig> {
         }
     }
 
+    if let Some(path) = bridge_config_path() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(cfg) = serde_json::from_str::<BridgeConfig>(&raw) {
+                if cfg.port > 0 && !cfg.token.is_empty() {
+                    return Some(cfg);
+                }
+            }
+        }
+    }
+
     None
+}
+
+/// Sends a best-effort `POST /action/overlay-closed` (<= 250ms total timeout) to the local
+/// plugin bridge so the status bar immediately reflects `Off`, then returns.
+fn notify_bridge_closed_best_effort() {
+    let Some(cfg) = load_bridge_config() else {
+        return;
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), cfg.port);
+    let timeout = Duration::from_millis(BRIDGE_CLOSE_TIMEOUT_MS);
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {
+        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = stream.set_read_timeout(Some(timeout));
+        let req = format!(
+            "POST /action/overlay-closed HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            cfg.port, cfg.token
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.flush();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+        }
+    }
+}
+
+fn hard_exit_now() -> ! {
+    notify_bridge_closed_best_effort();
+    std::process::exit(0);
+}
+
+fn resolve_work_area(window: &WebviewWindow) -> WorkArea {
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+
+    #[cfg(target_os = "windows")]
+    if let Some((left, top, width, height)) = win32_overlay::get_primary_work_area_physical() {
+        return WorkArea {
+            x: (left as f64) / scale,
+            y: (top as f64) / scale,
+            width: (width as f64) / scale,
+            height: (height as f64) / scale,
+            scale_factor: scale,
+        };
+    }
+
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        let wa = monitor.work_area();
+        return WorkArea {
+            x: (wa.position.x as f64) / scale,
+            y: (wa.position.y as f64) / scale,
+            width: (wa.size.width as f64) / scale,
+            height: (wa.size.height as f64) / scale,
+            scale_factor: scale,
+        };
+    }
+
+    WorkArea {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1040.0,
+        scale_factor: scale,
+    }
+}
+
+fn apply_clamped_window_bounds(
+    window: &WebviewWindow,
+    requested: LogicalBounds,
+    show: bool,
+) -> LogicalBounds {
+    let wa = resolve_work_area(window);
+    let clamped = clamp_bounds_to_work_area(requested, wa);
+    let (phys_x, phys_y, phys_w, phys_h) = logical_to_physical(clamped, wa.scale_factor);
+
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        win32_overlay::set_window_bounds_atomic(hwnd.0, phys_x, phys_y, phys_w, phys_h, show);
+        return clamped;
+    }
+
+    let _ = window.set_size(tauri::PhysicalSize::new(phys_w as u32, phys_h as u32));
+    let _ = window.set_position(tauri::PhysicalPosition::new(phys_x, phys_y));
+    if show {
+        let _ = window.show();
+    }
+    clamped
+}
+
+#[tauri::command]
+fn is_smoke_test(state: State<'_, LaunchState>) -> bool {
+    state.smoke_test
+}
+
+#[tauri::command]
+fn get_work_area(window: WebviewWindow) -> WorkArea {
+    resolve_work_area(&window)
+}
+
+#[tauri::command]
+fn set_window_bounds(
+    window: WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> LogicalBounds {
+    apply_clamped_window_bounds(
+        &window,
+        LogicalBounds {
+            x,
+            y,
+            width,
+            height,
+        },
+        false,
+    )
+}
+
+#[tauri::command]
+fn frontend_ready(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, LaunchState>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> bool {
+    state.frontend_ready.store(true, Ordering::SeqCst);
+
+    if state.smoke_test {
+        println!("SMOKE_TEST_OK");
+        let _ = std::io::stdout().flush();
+        app.exit(0);
+        return true;
+    }
+
+    let wa = resolve_work_area(&window);
+    let default_w = width.unwrap_or(28.0);
+    let default_h = height.unwrap_or(28.0);
+    let initial = LogicalBounds {
+        x: x.unwrap_or(wa.x + wa.width - default_w - 24.0),
+        y: y.unwrap_or(wa.y + 18.0),
+        width: default_w,
+        height: default_h,
+    };
+    apply_clamped_window_bounds(&window, initial, true);
+    true
+}
+
+#[tauri::command]
+fn read_bridge_config() -> Option<BridgeConfig> {
+    load_bridge_config()
 }
 
 #[tauri::command]
@@ -95,71 +228,154 @@ fn focus_orca_window() -> bool {
 }
 
 #[tauri::command]
+fn hard_exit_overlay() {
+    hard_exit_now();
+}
+
+#[tauri::command]
 fn shutdown_overlay(app: AppHandle) {
     app.exit(0);
 }
 
+fn is_allowed_navigation(url: &tauri::Url) -> bool {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    if scheme == "tauri" && host == "localhost" {
+        return true;
+    }
+    if (scheme == "http" || scheme == "https") && host == "tauri.localhost" {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if scheme == "http" && host == "127.0.0.1" && url.port() == Some(1420) {
+        return true;
+    }
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let shared_hit = Arc::new(Mutex::new(HitTestState::default()));
-    let hit_for_thread = Arc::clone(&shared_hit);
+    let smoke_test = std::env::args().any(|arg| arg == "--smoke-test");
+    let frontend_ready_flag = Arc::new(AtomicBool::new(false));
+    let ready_for_watchdog = Arc::clone(&frontend_ready_flag);
+
+    let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
+        .on_navigation(|_webview, url| is_allowed_navigation(url))
+        .build();
 
     tauri::Builder::default()
-        .manage(SharedHitState(shared_hit))
+        .plugin(nav_guard)
+        .manage(LaunchState {
+            smoke_test,
+            frontend_ready: frontend_ready_flag,
+        })
         .invoke_handler(tauri::generate_handler![
-            update_hit_rects,
-            set_dragging,
+            is_smoke_test,
+            get_work_area,
+            set_window_bounds,
+            frontend_ready,
             read_bridge_config,
             focus_orca_window,
+            hard_exit_overlay,
             shutdown_overlay,
         ])
         .setup(move |app| {
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_ignore_cursor_events(true);
+                // Small bounded window keeps normal cursor input; outside pixels are outside the HWND.
+                let _ = window.set_ignore_cursor_events(false);
 
                 #[cfg(target_os = "windows")]
-                {
-                    if let Ok(hwnd) = window.hwnd() {
-                        win32_overlay::configure_no_activate_overlay(hwnd.0);
-                        let _ = win32_overlay::position_to_primary_work_area(hwnd.0);
-
-                        let hwnd_addr = hwnd.0 as usize;
-                        let win_clone = window.clone();
-                        std::thread::spawn(move || {
-                            let mut last_capturing = false;
-                            loop {
-                                std::thread::sleep(Duration::from_millis(HIT_TICK_MS));
-                                let raw_ptr = hwnd_addr as *mut std::ffi::c_void;
-                                let Some((rel_x, rel_y)) =
-                                    win32_overlay::cursor_pos_relative_to_window(raw_ptr)
-                                else {
-                                    continue;
-                                };
-                                let scale = win_clone.scale_factor().unwrap_or(1.0).max(0.5);
-                                let lx = (rel_x as f64) / scale;
-                                let ly = (rel_y as f64) / scale;
-
-                                let should_capture = match hit_for_thread.lock() {
-                                    Ok(guard) => should_capture_cursor(
-                                        lx,
-                                        ly,
-                                        &guard.rects,
-                                        guard.dragging,
-                                        HIT_PADDING_PX,
-                                    ),
-                                    Err(_) => false,
-                                };
-
-                                if should_capture != last_capturing {
-                                    if win_clone.set_ignore_cursor_events(!should_capture).is_ok() {
-                                        last_capturing = should_capture;
-                                    }
-                                }
-                            }
-                        });
-                    }
+                if let Ok(hwnd) = window.hwnd() {
+                    win32_overlay::configure_no_activate_overlay(hwnd.0);
                 }
             }
+
+            // Watchdog guarantees invisible failure if React / handshake never completes.
+            std::thread::spawn(move || {
+                let wait_ms = if smoke_test {
+                    SMOKE_TEST_TIMEOUT_MS
+                } else {
+                    HANDSHAKE_SHOW_TIMEOUT_MS
+                };
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                if !ready_for_watchdog.load(Ordering::SeqCst) {
+                    if smoke_test {
+                        eprintln!("SMOKE_TEST_TIMEOUT");
+                        let _ = std::io::stderr().flush();
+                    }
+                    std::process::exit(1);
+                }
+            });
+
+            if !smoke_test {
+                // 1. System tray icon with native menu items
+                let toggle_item = MenuItem::with_id(
+                    app,
+                    "toggle-panel",
+                    "展开 / 收起通知面板",
+                    true,
+                    None::<&str>,
+                )?;
+                let mute_item = MenuItem::with_id(
+                    app,
+                    "toggle-mute",
+                    "切换弹窗静音",
+                    true,
+                    None::<&str>,
+                )?;
+                let reset_item = MenuItem::with_id(
+                    app,
+                    "reset-position",
+                    "重置回主屏右上角",
+                    true,
+                    None::<&str>,
+                )?;
+                let quit_item = MenuItem::with_id(
+                    app,
+                    "quit",
+                    "立即退出悬浮窗 (Ctrl+Shift+Alt+Q)",
+                    true,
+                    None::<&str>,
+                )?;
+
+                let menu =
+                    Menu::with_items(app, &[&toggle_item, &mute_item, &reset_item, &quit_item])?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("orca-liquid-tray")
+                    .menu(&menu)
+                    .tooltip("Orca Liquid Glass Notify (Ctrl+Shift+Alt+Q 强制退出)")
+                    .show_menu_on_left_click(true)
+                    .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                        "toggle-panel" => {
+                            let _ = app_handle.emit("tray-toggle-panel", ());
+                        }
+                        "toggle-mute" => {
+                            let _ = app_handle.emit("tray-toggle-mute", ());
+                        }
+                        "reset-position" => {
+                            let _ = app_handle.emit("tray-reset-position", ());
+                        }
+                        "quit" => {
+                            hard_exit_now();
+                        }
+                        _ => {}
+                    });
+
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _tray = tray_builder.build(app)?;
+
+                // 2. Global emergency hotkey: Ctrl+Shift+Alt+Q
+                #[cfg(target_os = "windows")]
+                win32_overlay::spawn_emergency_hotkey_thread(|| {
+                    hard_exit_now();
+                });
+            }
+
             Ok(())
         })
         .run(tauri::generate_context!())

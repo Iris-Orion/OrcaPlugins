@@ -1,58 +1,91 @@
-import type { CapsuleLayoutState, EffectiveOrientation, OrientationLock } from '@/types'
+import type {
+  CapsuleLayoutState,
+  EffectiveOrientation,
+  LogicalBounds,
+  OrientationLock,
+  WorkArea,
+} from '@/types'
 
 export const EDGE_SNAP_THRESHOLD_PX = 32
 export const DRAG_THRESHOLD_PX = 5
-export const CAPSULE_STORAGE_KEY = 'orca-liquid-notify:capsule-layout:v1'
+export const MAX_LOGICAL_WIDTH = 400
+export const MAX_LOGICAL_HEIGHT = 480
+export const CAPSULE_STORAGE_KEY = 'orca-liquid-notify:capsule-layout:v2'
 
-export function clampCapsulePosition(
-  x: number,
-  y: number,
-  capsuleWidth: number,
-  capsuleHeight: number,
-  viewportWidth: number,
-  viewportHeight: number
-): { x: number; y: number } {
-  const margin = 8
-  const maxX = Math.max(margin, viewportWidth - capsuleWidth - margin)
-  const maxY = Math.max(margin, viewportHeight - capsuleHeight - margin)
+export const WINDOW_SIZES = {
+  microDot: { width: 28, height: 28 },
+  capsuleHorizontal: { width: 132, height: 44 },
+  capsuleVertical: { width: 44, height: 132 },
+  contextMenu: { width: 200, height: 240 },
+  toastNormal: { width: 348, height: 200 },
+  toastNeedsYou: { width: 348, height: 280 },
+  popoverOpen: { width: 368, height: 432 },
+} as const
+
+export const FALLBACK_WORK_AREA: WorkArea = {
+  x: 0,
+  y: 0,
+  width: 1920,
+  height: 1040,
+  scaleFactor: 1,
+}
+
+export function clampAnchorToWorkArea(
+  anchorX: number,
+  anchorY: number,
+  capsuleW: number,
+  capsuleH: number,
+  wa: WorkArea
+): { anchorX: number; anchorY: number } {
+  const minX = wa.x + 4
+  const maxX = Math.max(minX, wa.x + wa.width - capsuleW - 4)
+  const minY = wa.y + 4
+  const maxY = Math.max(minY, wa.y + wa.height - capsuleH - 4)
   return {
-    x: Math.round(Math.min(Math.max(margin, x), maxX)),
-    y: Math.round(Math.min(Math.max(margin, y), maxY)),
+    anchorX: Math.round(Math.min(Math.max(minX, anchorX), maxX)),
+    anchorY: Math.round(Math.min(Math.max(minY, anchorY), maxY)),
   }
 }
 
 export function defaultTopRightLayout(
-  viewportWidth: number,
+  wa: WorkArea,
   orientationLock: OrientationLock = 'auto'
 ): CapsuleLayoutState {
-  const defaultWidth = 152
+  const defaultW = WINDOW_SIZES.capsuleHorizontal.width
   return {
-    x: Math.max(16, Math.round(viewportWidth - defaultWidth - 40)),
-    y: 18,
+    anchorX: Math.max(wa.x + 12, Math.round(wa.x + wa.width - defaultW - 24)),
+    anchorY: Math.round(wa.y + 18),
     orientationLock,
   }
 }
 
-export function loadCapsuleLayout(
-  viewportWidth: number,
-  viewportHeight: number
-): CapsuleLayoutState {
+export function loadCapsuleLayout(wa: WorkArea): CapsuleLayoutState {
   try {
     const raw = window.localStorage.getItem(CAPSULE_STORAGE_KEY)
-    if (!raw) return defaultTopRightLayout(viewportWidth)
-    const parsed = JSON.parse(raw) as Partial<CapsuleLayoutState>
+    if (!raw) return defaultTopRightLayout(wa)
+    const parsed = JSON.parse(raw) as Partial<CapsuleLayoutState> & { x?: number; y?: number }
     const lock: OrientationLock =
       parsed.orientationLock === 'horizontal' ||
       parsed.orientationLock === 'vertical' ||
       parsed.orientationLock === 'auto'
         ? parsed.orientationLock
         : 'auto'
-    const rawX = typeof parsed.x === 'number' && Number.isFinite(parsed.x) ? parsed.x : viewportWidth - 192
-    const rawY = typeof parsed.y === 'number' && Number.isFinite(parsed.y) ? parsed.y : 18
-    const clamped = clampCapsulePosition(rawX, rawY, 48, 48, viewportWidth, viewportHeight)
-    return { x: clamped.x, y: clamped.y, orientationLock: lock }
+    const rawX =
+      typeof parsed.anchorX === 'number' && Number.isFinite(parsed.anchorX)
+        ? parsed.anchorX
+        : typeof parsed.x === 'number' && Number.isFinite(parsed.x)
+          ? parsed.x
+          : defaultTopRightLayout(wa).anchorX
+    const rawY =
+      typeof parsed.anchorY === 'number' && Number.isFinite(parsed.anchorY)
+        ? parsed.anchorY
+        : typeof parsed.y === 'number' && Number.isFinite(parsed.y)
+          ? parsed.y
+          : defaultTopRightLayout(wa).anchorY
+    const clamped = clampAnchorToWorkArea(rawX, rawY, 44, 44, wa)
+    return { anchorX: clamped.anchorX, anchorY: clamped.anchorY, orientationLock: lock }
   } catch {
-    return defaultTopRightLayout(viewportWidth)
+    return defaultTopRightLayout(wa)
   }
 }
 
@@ -65,50 +98,61 @@ export function saveCapsuleLayout(layout: CapsuleLayoutState): void {
 }
 
 export function resolveEffectiveOrientation(
-  x: number,
+  anchorX: number,
   capsuleWidth: number,
-  viewportWidth: number,
+  wa: WorkArea,
   lock: OrientationLock
 ): EffectiveOrientation {
   if (lock === 'horizontal') return 'horizontal'
   if (lock === 'vertical') return 'vertical'
-  const distLeft = Math.max(0, x)
-  const distRight = Math.max(0, viewportWidth - (x + capsuleWidth))
+  const distLeft = Math.max(0, anchorX - wa.x)
+  const distRight = Math.max(0, wa.x + wa.width - (anchorX + capsuleWidth))
   if (distLeft <= EDGE_SNAP_THRESHOLD_PX || distRight <= EDGE_SNAP_THRESHOLD_PX) {
     return 'vertical'
   }
   return 'horizontal'
 }
 
-export interface PopoverPlacement {
-  side: 'top' | 'bottom'
-  align: 'start' | 'center' | 'end'
-  from: 'top' | 'bottom'
+export interface InwardWindowResult {
+  bounds: LogicalBounds
+  growLeft: boolean
+  growUp: boolean
 }
 
-export function computePopoverPlacement(
-  capsuleX: number,
-  capsuleY: number,
-  capsuleWidth: number,
-  capsuleHeight: number,
-  viewportWidth: number,
-  viewportHeight: number
-): PopoverPlacement {
-  const cx = capsuleX + capsuleWidth / 2
-  const cy = capsuleY + capsuleHeight / 2
+export function computeInwardWindowBounds(
+  anchorX: number,
+  anchorY: number,
+  capsuleW: number,
+  capsuleH: number,
+  targetW: number,
+  targetH: number,
+  wa: WorkArea
+): InwardWindowResult {
+  const winW = Math.min(Math.max(16, targetW), MAX_LOGICAL_WIDTH, wa.width)
+  const winH = Math.min(Math.max(16, targetH), MAX_LOGICAL_HEIGHT, wa.height)
 
-  const isTopHalf = cy < viewportHeight * 0.55
-  const side: 'top' | 'bottom' = isTopHalf ? 'bottom' : 'top'
-  const from: 'top' | 'bottom' = isTopHalf ? 'top' : 'bottom'
+  const centerX = anchorX + capsuleW / 2
+  const centerY = anchorY + capsuleH / 2
 
-  let align: 'start' | 'center' | 'end' = 'center'
-  if (cx < viewportWidth * 0.35) {
-    align = 'start'
-  } else if (cx > viewportWidth * 0.65) {
-    align = 'end'
+  const growLeft = centerX >= wa.x + wa.width / 2
+  const growUp = centerY >= wa.y + wa.height / 2
+
+  const rawX = growLeft ? anchorX + capsuleW - winW : anchorX
+  const rawY = growUp ? anchorY + capsuleH - winH : anchorY
+
+  const maxX = Math.max(wa.x, wa.x + wa.width - winW)
+  const maxY = Math.max(wa.y, wa.y + wa.height - winH)
+
+  return {
+    bounds: {
+      x: Math.round(Math.min(Math.max(wa.x, rawX), maxX)),
+      y: Math.round(Math.min(Math.max(wa.y, rawY), maxY)),
+      width: Math.round(winW),
+      height: Math.round(winH),
+    },
+    growLeft,
+    growUp,
   }
-
-  return { side, align, from }
 }
 
 export function formatRelativeTime(timestampMs: number, nowMs: number): string {

@@ -32,21 +32,32 @@ async function readBridgeConfig(): Promise<BridgeConfig | null> {
 }
 
 export interface UseBridgeConnectionOptions {
+  enabled: boolean
   onToast: (payload: ToastEventPayload) => void
   onResetPosition: () => void
+  onHandshakeReady: () => void
 }
 
-export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConnectionOptions) {
+export function useBridgeConnection({
+  enabled,
+  onToast,
+  onResetPosition,
+  onHandshakeReady,
+}: UseBridgeConnectionOptions) {
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(EMPTY_SNAPSHOT)
   const [connected, setConnected] = useState(false)
   const configRef = useRef<BridgeConfig | null>(null)
+  const handshakeSentRef = useRef(false)
   const onToastRef = useRef(onToast)
   const onResetRef = useRef(onResetPosition)
+  const onHandshakeRef = useRef(onHandshakeReady)
 
   onToastRef.current = onToast
   onResetRef.current = onResetPosition
+  onHandshakeRef.current = onHandshakeReady
 
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
     let source: EventSource | null = null
     let retryTimer: number | null = null
@@ -63,7 +74,27 @@ export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConne
       if (retryTimer !== null) window.clearTimeout(retryTimer)
       retryTimer = window.setTimeout(() => {
         void connect()
-      }, 2000)
+      }, 1500)
+    }
+
+    const sendHandshake = async (cfg: BridgeConfig) => {
+      if (handshakeSentRef.current || cancelled) return
+      try {
+        const res = await fetch(`http://127.0.0.1:${cfg.port}/action/handshake-ready`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        })
+        if (res.ok && !cancelled) {
+          handshakeSentRef.current = true
+          onHandshakeRef.current()
+        }
+      } catch {
+        // Retry on next connection tick; Rust 3.5s watchdog guards startup.
+      }
     }
 
     const connect = async () => {
@@ -82,7 +113,10 @@ export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConne
       source = es
 
       es.addEventListener('open', () => {
-        if (!cancelled) setConnected(true)
+        if (!cancelled) {
+          setConnected(true)
+          void sendHandshake(cfg)
+        }
       })
 
       es.addEventListener('snapshot', (ev) => {
@@ -90,6 +124,7 @@ export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConne
           const data = JSON.parse((ev as MessageEvent<string>).data) as BridgeSnapshot
           setSnapshot(data)
           setConnected(true)
+          void sendHandshake(cfg)
         } catch {
           // Ignore malformed snapshot frame.
         }
@@ -129,7 +164,7 @@ export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConne
       if (retryTimer !== null) window.clearTimeout(retryTimer)
       closeSource()
     }
-  }, [])
+  }, [enabled])
 
   const postAction = useCallback(async (path: string, body: Record<string, unknown>) => {
     const cfg = configRef.current ?? (await readBridgeConfig())
@@ -182,11 +217,18 @@ export function useBridgeConnection({ onToast, onResetPosition }: UseBridgeConne
     [postAction]
   )
 
+  const hardExitOverlay = useCallback(() => {
+    if (isTauriRuntime()) {
+      void invoke('hard_exit_overlay').catch(() => {})
+    }
+  }, [])
+
   return {
     snapshot,
     connected,
     focusAgent,
     answerBotItem,
     toggleMute,
+    hardExitOverlay,
   }
 }

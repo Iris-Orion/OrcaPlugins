@@ -15,18 +15,18 @@
       {
         "label": "main",
         "title": "Orca Liquid Glass Notify",
-        "width": 1920,
-        "height": 1080,
-        "x": 0,
-        "y": 0,
+        "width": 28,
+        "height": 28,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false,
         "resizable": false,
+        "maximizable": false,
+        "fullscreen": false,
         "focus": false,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
