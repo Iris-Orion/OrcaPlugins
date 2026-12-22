@@ -1,0 +1,16 @@
+{
+  "name": "orca-liquid-notify-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit",
+    "validate": "orca plugin validate . --json",
+    "test": "orca plugin test . --json",
+    "inspect": "orca plugin inspect . --json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

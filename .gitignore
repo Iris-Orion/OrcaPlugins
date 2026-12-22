@@ -1,0 +1,16 @@
+# Dependencies & build artifacts
+node_modules/
+**/node_modules/
+overlay-tauri/dist/
+overlay-tauri/src-tauri/target/
+overlay-tauri/src-tauri/gen/
+
+# Orca generated artifacts
+.orca/shots/
+orca-plugin/.orca/shots/
+orca-plugin/.orca/types/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log

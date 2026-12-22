@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "liquid-notify",
+  "name": "Liquid Glass Notify",
+  "version": "0.1.0",
+  "description": "Global Liquid Glass desktop notification overlay for Orca coding agents, bot needs-you items, and automations.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "terminal:read" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "commands": [
+      {
+        "id": "liquidNotify.toggleMute",
+        "title": "Liquid Notify: Toggle Mute"
+      },
+      {
+        "id": "liquidNotify.resetPosition",
+        "title": "Liquid Notify: Reset Capsule Position"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "liquid-notify-status",
+        "text": "Liquid Notify",
+        "icon": "bell",
+        "tooltip": "Toggle Liquid Glass notification mute (use command palette to reset capsule position)",
+        "command": "liquidNotify.toggleMute"
+      }
+    ]
+  }
+}
