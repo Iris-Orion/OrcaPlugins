@@ -197,10 +197,11 @@ export function useBridgeConnection({
   )
 
   const answerBotItem = useCallback(
-    async (itemNumber: number, selectedOption: string) => {
+    async (itemNumber: number, selectedOption: string, environment?: string | null) => {
       await postAction('/action/answer-item', {
         number: itemNumber,
         selectedOption,
+        ...(environment ? { environment } : {}),
       })
     },
     [postAction]

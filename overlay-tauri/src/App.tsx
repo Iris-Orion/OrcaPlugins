@@ -98,7 +98,11 @@ export function App() {
   const rafMoveRef = useRef<number | null>(null)
   const actionsRef = useRef<{
     focusAgent: (workspaceId: string | null, terminalId: string | null) => Promise<void>
-    answerBotItem: (itemNumber: number, selectedOption: string) => Promise<void>
+    answerBotItem: (
+      itemNumber: number,
+      selectedOption: string,
+      environment?: string | null
+    ) => Promise<void>
     toggleMute: () => Promise<void>
   }>({
     focusAgent: async () => {},
@@ -879,7 +883,8 @@ export function App() {
                           onClick={async () => {
                             await actionsRef.current.answerBotItem(
                               payload.itemNumber as number,
-                              option
+                              option,
+                              payload.environment
                             )
                             toast.dismiss(item.id)
                           }}

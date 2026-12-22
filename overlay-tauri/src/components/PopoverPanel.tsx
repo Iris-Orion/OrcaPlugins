@@ -23,7 +23,11 @@ interface PopoverPanelProps {
   connected: boolean
   now: number
   onFocusAgent: (workspaceId: string | null, terminalId: string | null) => Promise<void>
-  onAnswerBotItem: (itemNumber: number, selectedOption: string) => Promise<void>
+  onAnswerBotItem: (
+    itemNumber: number,
+    selectedOption: string,
+    environment?: string | null
+  ) => Promise<void>
   onToggleMute: () => Promise<void>
   onClose: () => void
 }
@@ -164,8 +168,13 @@ export function PopoverPanel({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13px] font-semibold text-white">
-                    {agent.workspaceName}
+                  <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-white">
+                    <span className="truncate">{agent.workspaceName}</span>
+                    {agent.hostLabel && (
+                      <span className="shrink-0 rounded bg-[#3B82F6]/25 px-1.5 py-0.5 text-[10px] font-medium text-[#93C5FD]">
+                        {agent.hostLabel}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-white/65">
                     {agent.branch && (
@@ -228,6 +237,11 @@ export function PopoverPanel({
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-white">
                   <HugeiconsIcon icon={BotIcon} className="size-3.5 shrink-0 text-[#60A5FA]" />
                   <span className="truncate">{item.title}</span>
+                  {item.environment && item.environment !== 'local' && (
+                    <span className="shrink-0 rounded bg-[#3B82F6]/25 px-1.5 py-0.5 text-[10px] font-medium text-[#93C5FD]">
+                      {item.environment}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 text-[11px] text-white/60">
                   {item.botName} · #{item.number} · {formatRelativeTime(item.updatedAt, now)}
@@ -265,7 +279,7 @@ export function PopoverPanel({
                       onClick={async () => {
                         setAnsweringKey(key)
                         try {
-                          await onAnswerBotItem(item.number, opt)
+                          await onAnswerBotItem(item.number, opt, item.environment)
                         } finally {
                           setAnsweringKey(null)
                         }
@@ -326,6 +340,11 @@ export function PopoverPanel({
                     <div className="flex items-center gap-1.5 truncate text-xs font-semibold text-white">
                       <span className="size-1.5 shrink-0 rounded-full bg-[#F59E0B] shadow-[0_0_6px_#F59E0B]" />
                       <span className="truncate">{agent.workspaceName}</span>
+                      {agent.hostLabel && (
+                        <span className="shrink-0 rounded bg-[#3B82F6]/25 px-1.5 py-0.5 text-[10px] font-medium text-[#93C5FD]">
+                          {agent.hostLabel}
+                        </span>
+                      )}
                       {agent.agent && (
                         <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-normal text-white/75">
                           {agent.agent}

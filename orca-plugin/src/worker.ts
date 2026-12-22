@@ -23,6 +23,7 @@ const DEFAULT_PORT = 47831
 const MAX_PORT_ATTEMPTS = 10
 const SUCCESS_TINT_MS = 8000
 const HANDSHAKE_TIMEOUT_MS = 4000
+const WORKSPACE_POLL_INTERVAL_MS = 6_000
 const BOT_POLL_INTERVAL_MS = 10_000
 const AUTOMATION_POLL_INTERVAL_MS = 15_000
 const SSE_KEEPALIVE_MS = 20_000
@@ -75,6 +76,7 @@ interface ActiveSession {
   botItems: BotNeedsYouItem[]
   seenNeedsYouKeys: Set<string>
   botBaselineReady: boolean
+  reachableEnvironments: Set<string>
   runningAutomations: AutomationRunSummary[]
   failedAutomations: AutomationRunSummary[]
   seenFailedRunIds: Set<string>
@@ -471,39 +473,79 @@ async function readTerminalSummary(
   }
 }
 
+function formatHostLabel(hostId: string | null | undefined): string | null {
+  if (!hostId || hostId === 'local') return null
+  if (hostId.startsWith('ssh:')) return `SSH:${hostId.slice(4)}`
+  if (hostId.startsWith('runtime:')) return hostId.slice(8)
+  return hostId
+}
+
 async function syncWorkspacesAndAgents(session: ActiveSession): Promise<void> {
   if (session.disposed) return
+  const activeWsStatus = new Map<
+    string,
+    { state: 'working' | 'waiting'; lastActivityAt: number | null; ws: WorkspaceSummary }
+  >()
+
   try {
     const wsResult = await session.orca.host.call('workspace.list', { includeStatus: true })
     session.workspaces.clear()
     for (const ws of wsResult.workspaces ?? []) {
-      session.workspaces.set(ws.id, {
+      const summary: WorkspaceSummary = {
         id: ws.id,
         name: ws.name,
         branch: ws.branch ?? null,
         path: ws.path,
         kind: ws.kind,
-      })
+        hostId: ws.hostId ?? null,
+      }
+      session.workspaces.set(ws.id, summary)
+
+      const st = ws.status?.state
+      if (st === 'working' || st === 'permission') {
+        activeWsStatus.set(ws.id, {
+          state: st === 'permission' ? 'waiting' : 'working',
+          lastActivityAt: ws.status?.lastActivityAt ?? null,
+          ws: summary,
+        })
+      }
     }
   } catch (err) {
     session.orca.log(`workspace.list failed: ${String(err)}`)
   }
 
-  try {
-    const agentResult = await session.orca.host.call('agents.list')
-    const now = session.now()
-    const focusedWs = resolveWorkspace(session, session.activeWorkspaceId)
-    for (const entry of agentResult.agents ?? []) {
-      const key = entry.terminalId ?? `agent:${entry.title ?? entry.agent ?? 'unknown'}`
+  const now = session.now()
+  const recordAgentEntries = (
+    entries: {
+      terminalId: string | null
+      title: string | null
+      agent: string | null
+      state: 'working' | 'blocked' | 'waiting' | 'done'
+      stateStartedAt: number
+      task?: { title: string } | null
+    }[],
+    wsOverride: WorkspaceSummary | null
+  ): boolean => {
+    let sawActive = false
+    for (const entry of entries) {
+      const key =
+        entry.terminalId ??
+        `agent:${wsOverride?.id ?? 'focused'}:${entry.title ?? entry.agent ?? 'unknown'}`
       const existing = session.agents.get(key)
       const nextState: AgentDisplayState =
         entry.state === 'done' && existing?.state === 'failure' ? 'failure' : entry.state
+      if (nextState === 'working' || nextState === 'waiting' || nextState === 'blocked') {
+        sawActive = true
+      }
 
+      const hostId = wsOverride?.hostId ?? existing?.hostId ?? null
       session.agents.set(key, {
         key,
-        workspaceId: existing?.workspaceId ?? focusedWs?.id ?? session.activeWorkspaceId,
-        workspaceName: existing?.workspaceName ?? focusedWs?.name ?? 'Workspace',
-        branch: existing?.branch ?? focusedWs?.branch ?? null,
+        workspaceId: wsOverride?.id ?? existing?.workspaceId ?? session.activeWorkspaceId,
+        workspaceName: wsOverride?.name ?? existing?.workspaceName ?? 'Workspace',
+        branch: wsOverride?.branch ?? existing?.branch ?? null,
+        hostId,
+        hostLabel: formatHostLabel(hostId),
         terminalId: entry.terminalId,
         title: entry.title ?? entry.task?.title ?? entry.agent ?? 'Agent',
         agent: entry.agent,
@@ -513,8 +555,60 @@ async function syncWorkspacesAndAgents(session: ActiveSession): Promise<void> {
         terminalPreview: existing?.terminalPreview ?? [],
       })
     }
+    return sawActive
+  }
+
+  // 1. Focused workspace agents
+  try {
+    const agentResult = await session.orca.host.call('agents.list')
+    const focusedWs = resolveWorkspace(session, session.activeWorkspaceId)
+    recordAgentEntries(agentResult.agents ?? [], focusedWs)
   } catch (err) {
     session.orca.log(`agents.list failed: ${String(err)}`)
+  }
+
+  // 2. Non-focused and remote workspaces reported as active/permission by workspace.list
+  for (const [wsId, info] of activeWsStatus) {
+    if (session.disposed) return
+    let sawActiveAgent = false
+    try {
+      const wsAgents = await session.orca.host.call('agents.list', { workspaceId: wsId })
+      sawActiveAgent = recordAgentEntries(wsAgents.agents ?? [], info.ws)
+    } catch {
+      // Older Orca hosts or unreachable remote workspaces may reject workspaceId queries.
+    }
+
+    const syntheticKey = `ws:${wsId}`
+    if (!sawActiveAgent) {
+      const existing = session.agents.get(syntheticKey)
+      session.agents.set(syntheticKey, {
+        key: syntheticKey,
+        workspaceId: wsId,
+        workspaceName: info.ws.name,
+        branch: info.ws.branch,
+        hostId: info.ws.hostId ?? null,
+        hostLabel: formatHostLabel(info.ws.hostId),
+        terminalId: null,
+        title: info.state === 'waiting' ? '等待确认 / 输入' : '远程工作区运行中',
+        agent: null,
+        state: info.state,
+        stateStartedAt: existing?.stateStartedAt ?? info.lastActivityAt ?? now,
+        updatedAt: now,
+        terminalPreview: existing?.terminalPreview ?? [],
+      })
+    } else {
+      session.agents.delete(syntheticKey)
+    }
+  }
+
+  // Prune synthetic workspace entries that are no longer active
+  for (const key of Array.from(session.agents.keys())) {
+    if (key.startsWith('ws:')) {
+      const wsId = key.slice(3)
+      if (!activeWsStatus.has(wsId)) {
+        session.agents.delete(key)
+      }
+    }
   }
 
   broadcastSnapshot(session)
@@ -554,11 +648,14 @@ async function handleAgentStatusChanged(
     terminalPreview = []
   }
 
+  const hostId = resolvedWs?.hostId ?? existing?.hostId ?? null
   const record: AgentItem = {
     key,
     workspaceId: effectiveWorkspaceId,
     workspaceName,
     branch,
+    hostId,
+    hostLabel: formatHostLabel(hostId),
     terminalId: payload.terminalId ?? existing?.terminalId ?? null,
     title: payload.title ?? existing?.title ?? 'Coding Agent',
     agent: existing?.agent ?? null,
@@ -599,8 +696,17 @@ async function handleAgentStatusChanged(
 
 interface RawBotListEntry {
   name?: string
-  server?: unknown
+  server?: { name?: string; on?: string } | null
   chats?: { home?: boolean }
+}
+
+interface RawBotItemLink {
+  kind?: string
+  ref?: string
+  title?: string
+  state?: string
+  agent?: string | null
+  startedAt?: number | null
 }
 
 interface RawBotItem {
@@ -610,13 +716,28 @@ interface RawBotItem {
   status?: string
   updatedAt?: number
   version?: number
+  links?: RawBotItemLink[]
   question?: {
     ask?: string
     options?: unknown
   } | null
 }
 
-function extractNeedsYouItems(items: RawBotItem[], botName: string): BotNeedsYouItem[] {
+function resolveBotEnvironment(bot: RawBotListEntry): string {
+  if (bot.server && typeof bot.server === 'object') {
+    const serverName = bot.server.name || bot.server.on
+    if (typeof serverName === 'string' && serverName.trim().length > 0) {
+      return serverName.trim()
+    }
+  }
+  return 'local'
+}
+
+function extractNeedsYouItems(
+  items: RawBotItem[],
+  botName: string,
+  environment: string
+): BotNeedsYouItem[] {
   const result: BotNeedsYouItem[] = []
   for (const item of items) {
     if (item.status !== 'needs-you' && item.status !== 'needs_you') continue
@@ -638,9 +759,10 @@ function extractNeedsYouItems(items: RawBotItem[], botName: string): BotNeedsYou
       .filter((opt) => opt.length > 0)
 
     result.push({
-      uid: item.uid || `item-${item.number}`,
+      uid: item.uid || `${environment}-item-${item.number}`,
       number: item.number,
       botName,
+      environment,
       title: item.title || `Item #${item.number}`,
       ask: typeof item.question?.ask === 'string' ? item.question.ask : null,
       options,
@@ -650,40 +772,95 @@ function extractNeedsYouItems(items: RawBotItem[], botName: string): BotNeedsYou
   return result
 }
 
+function extractRemoteDispatchAgents(
+  items: RawBotItem[],
+  botName: string,
+  environment: string,
+  now: number
+): AgentItem[] {
+  if (environment === 'local') return []
+  const agents: AgentItem[] = []
+  for (const item of items) {
+    if (item.status !== 'in_progress' && item.status !== 'needs-you' && item.status !== 'needs_you') {
+      continue
+    }
+    const links = Array.isArray(item.links) ? item.links : []
+    for (const link of links) {
+      if (link.kind !== 'dispatch') continue
+      const st = (link.state || '').toLowerCase()
+      let displayState: AgentDisplayState | null = null
+      if (st === 'working' || st === 'running' || st === 'in_progress') displayState = 'working'
+      else if (st === 'waiting' || st === 'blocked' || st === 'needs-you') displayState = 'waiting'
+      else if (st === 'failed' || st === 'failure' || st === 'error') displayState = 'failure'
+      if (!displayState) continue
+
+      const refId = link.ref || `${item.number ?? 'x'}-${link.title ?? 'dispatch'}`
+      agents.push({
+        key: `remote-dispatch:${environment}:${botName}:${refId}`,
+        workspaceId: null,
+        workspaceName: botName,
+        branch: typeof item.number === 'number' ? `#${item.number}` : null,
+        hostId: `runtime:${environment}`,
+        hostLabel: environment,
+        terminalId: null,
+        title: link.title || item.title || 'Remote Dispatch',
+        agent: link.agent ?? null,
+        state: displayState,
+        stateStartedAt: typeof link.startedAt === 'number' ? link.startedAt : item.updatedAt ?? now,
+        updatedAt: item.updatedAt ?? now,
+        terminalPreview: [],
+      })
+    }
+  }
+  return agents
+}
+
 async function pollBotItems(session: ActiveSession): Promise<void> {
   if (session.disposed) return
   const collected: BotNeedsYouItem[] = []
-  const seenNumbers = new Set<number>()
+  const seenKeys = new Set<string>()
+  const activeRemoteDispatches = new Map<string, AgentItem>()
+  const nextReachableEnvs = new Set<string>(['local'])
+  const now = session.now()
 
   try {
-    const botListRaw = await session.runOrcaCli(['bot', 'list', '--environment', 'local', '--json'])
+    const botListRaw = await session.runOrcaCli(['bot', 'list', '--json'])
     const botListJson = parseJsonSafe(botListRaw)
     const botResult = botListJson?.result as { bots?: RawBotListEntry[] } | undefined
-    const localBots = (botResult?.bots ?? []).filter(
-      (b) => typeof b.name === 'string' && b.name.length > 0 && (!b.server || b.chats?.home === true)
+    const allBots = (botResult?.bots ?? []).filter(
+      (b) => typeof b.name === 'string' && b.name.length > 0
     )
 
-    if (localBots.length > 0) {
-      for (const bot of localBots) {
+    if (allBots.length > 0) {
+      for (const bot of allBots) {
         const botName = bot.name as string
+        const envName = resolveBotEnvironment(bot)
+        nextReachableEnvs.add(envName)
         try {
           const itemRaw = await session.runOrcaCli([
             'bot',
             'item',
             'list',
             '--environment',
-            'local',
+            envName,
             '--bot',
             botName,
             '--json',
           ])
           const itemJson = parseJsonSafe(itemRaw)
           const itemResult = itemJson?.result as { items?: RawBotItem[] } | undefined
-          for (const parsed of extractNeedsYouItems(itemResult?.items ?? [], botName)) {
-            if (!seenNumbers.has(parsed.number)) {
-              seenNumbers.add(parsed.number)
+          const rawItems = itemResult?.items ?? []
+
+          for (const parsed of extractNeedsYouItems(rawItems, botName, envName)) {
+            const dedupeKey = `${envName}:${parsed.number}`
+            if (!seenKeys.has(dedupeKey)) {
+              seenKeys.add(dedupeKey)
               collected.push(parsed)
             }
+          }
+
+          for (const dispatchAgent of extractRemoteDispatchAgents(rawItems, botName, envName, now)) {
+            activeRemoteDispatches.set(dispatchAgent.key, dispatchAgent)
           }
         } catch {
           // Skip individual bot failures without blocking others.
@@ -702,10 +879,12 @@ async function pollBotItems(session: ActiveSession): Promise<void> {
       const directResult = directJson?.result as { botName?: string; items?: RawBotItem[] } | undefined
       for (const parsed of extractNeedsYouItems(
         directResult?.items ?? [],
-        directResult?.botName || 'Bot'
+        directResult?.botName || 'Bot',
+        'local'
       )) {
-        if (!seenNumbers.has(parsed.number)) {
-          seenNumbers.add(parsed.number)
+        const dedupeKey = `local:${parsed.number}`
+        if (!seenKeys.has(dedupeKey)) {
+          seenKeys.add(dedupeKey)
           collected.push(parsed)
         }
       }
@@ -715,12 +894,24 @@ async function pollBotItems(session: ActiveSession): Promise<void> {
     return
   }
 
+  session.reachableEnvironments = nextReachableEnvs
+
+  // Merge active remote bot dispatches into session.agents and prune finished ones
+  for (const key of Array.from(session.agents.keys())) {
+    if (key.startsWith('remote-dispatch:') && !activeRemoteDispatches.has(key)) {
+      session.agents.delete(key)
+    }
+  }
+  for (const [key, agent] of activeRemoteDispatches) {
+    session.agents.set(key, agent)
+  }
+
   collected.sort((a, b) => b.updatedAt - a.updatedAt)
   session.botItems = collected
 
   const newToasts: BotNeedsYouItem[] = []
   for (const item of collected) {
-    const key = `${item.number}:${item.ask ?? ''}:${item.options.join('|')}`
+    const key = `${item.environment ?? 'local'}:${item.number}:${item.ask ?? ''}:${item.options.join('|')}`
     if (!session.seenNeedsYouKeys.has(key)) {
       session.seenNeedsYouKeys.add(key)
       newToasts.push(item)
@@ -731,13 +922,17 @@ async function pollBotItems(session: ActiveSession): Promise<void> {
   broadcastSnapshot(session)
 
   for (const item of newToasts) {
+    const envPrefix =
+      item.environment && item.environment !== 'local' ? `${item.environment} · ` : ''
     emitToast(session, {
-      id: `bot-item-${item.number}-${session.now()}`,
+      id: `bot-item-${item.environment ?? 'local'}-${item.number}-${session.now()}`,
       kind: 'needs-you',
       title: item.title,
-      subtitle: `${item.botName} · #${item.number}`,
+      subtitle: `${envPrefix}${item.botName} · #${item.number}`,
       itemNumber: item.number,
       botName: item.botName,
+      environment: item.environment ?? 'local',
+      hostLabel: item.environment && item.environment !== 'local' ? item.environment : null,
       questionAsk: item.ask,
       questionOptions: item.options,
       at: item.updatedAt,
@@ -761,67 +956,81 @@ interface RawAutomationRun {
 
 async function pollAutomations(session: ActiveSession): Promise<void> {
   if (session.disposed) return
-  try {
-    const raw = await session.runOrcaCli([
-      'automations',
-      'runs',
-      '--environment',
-      'local',
-      '--limit',
-      '30',
-      '--json',
-    ])
-    const parsed = parseJsonSafe(raw)
-    const result = parsed?.result as { runs?: RawAutomationRun[] } | undefined
-    const runs = result?.runs ?? []
+  const envs = Array.from(session.reachableEnvironments)
+  if (envs.length === 0) envs.push('local')
 
-    const running: AutomationRunSummary[] = []
-    const failed: AutomationRunSummary[] = []
-    const newlyFailed: AutomationRunSummary[] = []
+  const running: AutomationRunSummary[] = []
+  const failed: AutomationRunSummary[] = []
+  const newlyFailed: AutomationRunSummary[] = []
 
-    for (const run of runs) {
-      const id = run.id || run.runId || `${run.automationId ?? 'auto'}-${run.startedAt ?? 0}`
-      const status = (run.status || '').toLowerCase()
-      const outcome = (run.outcome || '').toLowerCase()
-      const summary: AutomationRunSummary = {
-        id,
-        automationId: run.automationId ?? null,
-        name: run.automationName || run.name || run.title || 'Automation',
-        status: run.status || 'unknown',
-        startedAt: typeof run.startedAt === 'number' ? run.startedAt : null,
-        finishedAt: typeof run.finishedAt === 'number' ? run.finishedAt : null,
-        error: typeof run.error === 'string' ? run.error : null,
-      }
+  for (const envName of envs) {
+    if (session.disposed) return
+    try {
+      const raw = await session.runOrcaCli([
+        'automations',
+        'runs',
+        '--environment',
+        envName,
+        '--limit',
+        '30',
+        '--json',
+      ])
+      const parsed = parseJsonSafe(raw)
+      const result = parsed?.result as { runs?: RawAutomationRun[] } | undefined
+      const runs = result?.runs ?? []
 
-      if (status === 'running' || status === 'in_progress' || status === 'queued') {
-        running.push(summary)
-      } else if (status === 'failed' || status === 'error' || outcome === 'failure') {
-        failed.push(summary)
-        if (!session.seenFailedRunIds.has(id)) {
-          session.seenFailedRunIds.add(id)
-          if (session.automationBaselineReady) {
-            newlyFailed.push(summary)
+      for (const run of runs) {
+        const rawId = run.id || run.runId || `${run.automationId ?? 'auto'}-${run.startedAt ?? 0}`
+        const id = envName === 'local' ? rawId : `${envName}:${rawId}`
+        const status = (run.status || '').toLowerCase()
+        const outcome = (run.outcome || '').toLowerCase()
+        const summary: AutomationRunSummary = {
+          id,
+          automationId: run.automationId ?? null,
+          environment: envName,
+          name: run.automationName || run.name || run.title || 'Automation',
+          status: run.status || 'unknown',
+          startedAt: typeof run.startedAt === 'number' ? run.startedAt : null,
+          finishedAt: typeof run.finishedAt === 'number' ? run.finishedAt : null,
+          error: typeof run.error === 'string' ? run.error : null,
+        }
+
+        if (status === 'running' || status === 'in_progress' || status === 'queued') {
+          running.push(summary)
+        } else if (status === 'failed' || status === 'error' || outcome === 'failure') {
+          failed.push(summary)
+          if (!session.seenFailedRunIds.has(id)) {
+            session.seenFailedRunIds.add(id)
+            if (session.automationBaselineReady) {
+              newlyFailed.push(summary)
+            }
           }
         }
       }
+    } catch (err) {
+      session.orca.log(`automations poll failed (${envName}): ${String(err)}`)
     }
+  }
 
-    session.automationBaselineReady = true
-    session.runningAutomations = running
-    session.failedAutomations = failed.slice(0, 5)
-    broadcastSnapshot(session)
+  session.automationBaselineReady = true
+  session.runningAutomations = running
+  session.failedAutomations = failed.slice(0, 5)
+  broadcastSnapshot(session)
 
-    for (const run of newlyFailed) {
-      emitToast(session, {
-        id: `auto-fail-${run.id}`,
-        kind: 'failure',
-        title: run.name,
-        subtitle: run.error ? `Automation failed: ${run.error}` : 'Automation run failed',
-        at: run.finishedAt ?? session.now(),
-      })
-    }
-  } catch (err) {
-    session.orca.log(`automations poll failed: ${String(err)}`)
+  for (const run of newlyFailed) {
+    const envPrefix =
+      run.environment && run.environment !== 'local' ? `[${run.environment}] ` : ''
+    emitToast(session, {
+      id: `auto-fail-${run.id}`,
+      kind: 'failure',
+      title: run.name,
+      subtitle: run.error
+        ? `${envPrefix}Automation failed: ${run.error}`
+        : `${envPrefix}Automation run failed`,
+      environment: run.environment ?? 'local',
+      hostLabel: run.environment && run.environment !== 'local' ? run.environment : null,
+      at: run.finishedAt ?? session.now(),
+    })
   }
 }
 
@@ -1005,6 +1214,10 @@ async function startBridgeServer(
           const itemNumber = typeof body.number === 'number' ? body.number : Number(body.number)
           const selectedOption =
             typeof body.selectedOption === 'string' ? body.selectedOption.trim() : ''
+          const environment =
+            typeof body.environment === 'string' && body.environment.trim().length > 0
+              ? body.environment.trim()
+              : 'local'
           if (!Number.isFinite(itemNumber) || !selectedOption) {
             sendJson(res, 400, { ok: false, error: 'number and selectedOption are required' })
             return
@@ -1015,13 +1228,13 @@ async function startBridgeServer(
             'comment',
             String(itemNumber),
             '--environment',
-            'local',
+            environment,
             '--text',
             selectedOption,
             '--json',
           ])
           await pollBotItems(session)
-          sendJson(res, 200, { ok: true, number: itemNumber, selectedOption })
+          sendJson(res, 200, { ok: true, number: itemNumber, selectedOption, environment })
         } catch (err) {
           sendJson(res, 500, { ok: false, error: String(err) })
         }
@@ -1145,6 +1358,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     botItems: [],
     seenNeedsYouKeys: new Set(),
     botBaselineReady: false,
+    reachableEnvironments: new Set(['local']),
     runningAutomations: [],
     failedAutomations: [],
     seenFailedRunIds: new Set(),
@@ -1205,6 +1419,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     void pollBotItems(session)
     void pollAutomations(session)
 
+    const wsTimer = setInterval(() => {
+      void syncWorkspacesAndAgents(session)
+    }, WORKSPACE_POLL_INTERVAL_MS)
+    wsTimer.unref()
+
     const botTimer = setInterval(() => {
       void pollBotItems(session)
     }, BOT_POLL_INTERVAL_MS)
@@ -1228,7 +1447,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }, SSE_KEEPALIVE_MS)
     keepaliveTimer.unref()
 
-    session.timers.push(botTimer, autoTimer, keepaliveTimer)
+    session.timers.push(wsTimer, botTimer, autoTimer, keepaliveTimer)
   }
 
   // Default Off on startup: never auto-spawn overlay until user clicks the status bar toggle.

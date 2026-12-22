@@ -6,6 +6,7 @@ export interface WorkspaceSummary {
   branch: string | null
   path: string
   kind: 'worktree' | 'folder'
+  hostId?: string | null
 }
 
 export interface AgentItem {
@@ -13,6 +14,8 @@ export interface AgentItem {
   workspaceId: string | null
   workspaceName: string
   branch: string | null
+  hostId?: string | null
+  hostLabel?: string | null
   terminalId: string | null
   title: string
   agent: string | null
@@ -26,6 +29,7 @@ export interface BotNeedsYouItem {
   uid: string
   number: number
   botName: string
+  environment?: string | null
   title: string
   ask: string | null
   options: string[]
@@ -35,6 +39,7 @@ export interface BotNeedsYouItem {
 export interface AutomationRunSummary {
   id: string
   automationId: string | null
+  environment?: string | null
   name: string
   status: string
   startedAt: number | null
@@ -74,6 +79,8 @@ export interface ToastEventPayload {
   terminalPreview?: string[]
   itemNumber?: number
   botName?: string
+  environment?: string | null
+  hostLabel?: string | null
   questionAsk?: string | null
   questionOptions?: string[]
   at: number
