@@ -9,7 +9,7 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useEffect } from 'react'
-import { GlassCard } from '@/components/liquid-glass'
+import { DesktopGlassSurface } from '@/components/DesktopGlassSurface'
 import type { OrientationLock } from '@/types'
 
 interface ContextMenuProps {
@@ -123,26 +123,31 @@ export function ContextMenu({
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <GlassCard
-        tint={0.76}
-        blur={14}
-        className="rounded-2xl border border-white/15 bg-neutral-950/82 p-1.5 text-white shadow-2xl"
+      <DesktopGlassSurface
+        radius={18}
+        bezel={18}
+        refract={13}
+        dispersion={0.58}
+        blur={0.016}
+        tintHex="#14161C"
+        tintAlpha={0.44}
+        className="p-1.5 text-white"
       >
         <div className="flex flex-col gap-0.5">
           {items.map((item) => (
             <div key={item.key}>
-              {item.dividerBefore && <div className="my-1 h-px bg-white/10" />}
+              {item.dividerBefore && <div className="my-1 h-px bg-white/14" />}
               <button
                 type="button"
                 onClick={item.action}
-                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium transition-colors ${
+                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] font-medium drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)] transition-colors ${
                   item.danger
-                    ? 'text-[#F6B4B4] hover:bg-[#C96A6A]/25 active:bg-[#C96A6A]/35'
-                    : 'text-white/90 hover:bg-white/14 active:bg-white/20'
+                    ? 'text-[#FFB4B4] hover:bg-[#C96A6A]/28 active:bg-[#C96A6A]/38'
+                    : 'text-white/95 hover:bg-white/16 active:bg-white/24'
                 }`}
               >
                 <span className="flex items-center gap-2">
-                  <HugeiconsIcon icon={item.icon} className="size-3.5 opacity-85" />
+                  <HugeiconsIcon icon={item.icon} className="size-3.5 opacity-90" />
                   <span>{item.label}</span>
                 </span>
                 {item.active && (
@@ -152,7 +157,7 @@ export function ContextMenu({
             </div>
           ))}
         </div>
-      </GlassCard>
+      </DesktopGlassSurface>
     </div>
   )
 }

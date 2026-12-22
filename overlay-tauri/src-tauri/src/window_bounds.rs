@@ -312,4 +312,47 @@ mod tests {
             EffectiveOrientation::Vertical
         );
     }
+
+    #[test]
+    fn supports_negative_coordinate_secondary_monitor() {
+        let left_monitor = WorkArea {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+            scale_factor: 1.0,
+        };
+        let clamped = clamp_bounds_to_work_area(
+            LogicalBounds {
+                x: -1910.0,
+                y: 40.0,
+                width: 44.0,
+                height: 132.0,
+            },
+            left_monitor,
+        );
+        assert_eq!(clamped.x, -1910.0);
+        assert_eq!(clamped.y, 40.0);
+        assert_eq!(
+            resolve_orientation(
+                -1910.0,
+                44.0,
+                left_monitor,
+                OrientationLock::Auto,
+                EDGE_SNAP_THRESHOLD_PX
+            ),
+            EffectiveOrientation::Vertical
+        );
+        let (pop_bounds, dir) = compute_inward_window_bounds(
+            -1910.0,
+            40.0,
+            44.0,
+            132.0,
+            396.0,
+            400.0,
+            left_monitor,
+        );
+        assert!(!dir.grow_left);
+        assert_eq!(pop_bounds.x, -1910.0);
+    }
 }

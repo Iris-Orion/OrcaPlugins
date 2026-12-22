@@ -3562,6 +3562,9 @@ let engine: GlassEngine | null | undefined
 /** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
 export function getGlassEngine(): GlassEngine | null {
   if (typeof window === 'undefined') return null
+  // Transparent WebView2 overlay on Windows stalls the renderer thread for >3.5s during
+  // ANGLE D3D11 WebGL2 shader compilation; use the built-in CSS frosted glass fallback instead.
+  if ('__TAURI_INTERNALS__' in window) return null
   if (engine === undefined) engine = createEngine()
   return engine
 }

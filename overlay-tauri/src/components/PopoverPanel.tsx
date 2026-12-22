@@ -12,7 +12,8 @@ import {
   Terminal,
 } from '@hugeicons/core-free-icons'
 import { useState } from 'react'
-import { GlassActionButton, GlassBadge, GlassButton, GlassCard } from '@/components/liquid-glass'
+import { DesktopGlassSurface } from '@/components/DesktopGlassSurface'
+import { GlassActionButton, GlassBadge, GlassButton } from '@/components/liquid-glass'
 import { formatRelativeTime } from '@/lib/layout'
 import { NIPPON_COLORS } from '@/lib/nippon-colors'
 import type { AgentItem, BridgeSnapshot } from '@/types'
@@ -43,7 +44,7 @@ function agentBadgeMeta(state: AgentItem['state']): { label: string; color: stri
       }
     case 'waiting':
       return {
-        label: '等待拍板',
+        label: '等待输入',
         color: NIPPON_COLORS.waiting.text,
         bg: NIPPON_COLORS.waiting.hex,
       }
@@ -87,10 +88,15 @@ export function PopoverPanel({
     snapshot.failedAutomations.length === 0
 
   return (
-    <GlassCard
-      tint={0.72}
-      blur={14}
-      className="flex max-h-[368px] w-[352px] flex-col gap-3 rounded-[24px] border border-white/15 bg-neutral-950/76 p-3.5 text-white shadow-2xl"
+    <DesktopGlassSurface
+      radius={24}
+      bezel={20}
+      refract={14}
+      dispersion={0.6}
+      blur={0.018}
+      tintHex="#14161C"
+      tintAlpha={0.46}
+      className="flex max-h-[372px] w-[336px] flex-col gap-3 p-3.5 text-white"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
@@ -103,9 +109,23 @@ export function PopoverPanel({
             )}
           </div>
           <p className="mt-0.5 mb-0 text-[11.5px] text-white/65">
-            {connected
-              ? `运行 ${snapshot.counts.working} · 待处理 ${snapshot.counts.waiting} · 失败 ${snapshot.counts.failures}`
-              : '正在等待 Orca 插件桥接连接…'}
+            {connected ? (
+              <>
+                <span className="inline-flex items-center gap-1 text-[#F59E0B]">
+                  运行 {snapshot.counts.working}
+                </span>
+                <span> · </span>
+                <span className="inline-flex items-center gap-1 text-[#60A5FA]">
+                  待输入 {snapshot.counts.waiting}
+                </span>
+                <span> · </span>
+                <span className="inline-flex items-center gap-1 text-[#F87171]">
+                  异常 {snapshot.counts.failures}
+                </span>
+              </>
+            ) : (
+              '正在等待 Orca 插件桥接连接…'
+            )}
           </p>
         </div>
 
@@ -183,7 +203,7 @@ export function PopoverPanel({
                 <GlassActionButton
                   size="sm"
                   material="tinted"
-                  className="bg-[#38A1DB]/85 text-white"
+                  className="bg-[#3B82F6]/85 text-white"
                   icon={<HugeiconsIcon icon={Terminal} className="size-3.5" />}
                   pendingLabel="跳转中"
                   successLabel="已聚焦"
@@ -201,12 +221,12 @@ export function PopoverPanel({
         {botItems.map((item) => (
           <div
             key={item.uid}
-            className="flex flex-col gap-2 rounded-2xl border border-[#E9B36D]/30 bg-black/30 p-3"
+            className="flex flex-col gap-2 rounded-2xl border border-[#3B82F6]/40 bg-black/30 p-3"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 text-[13px] font-semibold text-white">
-                  <HugeiconsIcon icon={BotIcon} className="size-3.5 shrink-0 text-[#E9B36D]" />
+                  <HugeiconsIcon icon={BotIcon} className="size-3.5 shrink-0 text-[#60A5FA]" />
                   <span className="truncate">{item.title}</span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-white/60">
@@ -221,7 +241,7 @@ export function PopoverPanel({
                   border: `1px solid ${NIPPON_COLORS.waiting.hex}66`,
                 }}
               >
-                待回复
+                待输入
               </span>
             </div>
 
@@ -241,7 +261,7 @@ export function PopoverPanel({
                       material="tinted"
                       pull={false}
                       disabled={isBusy}
-                      className="bg-[#E9B36D]/80 text-neutral-950"
+                      className="bg-[#3B82F6]/85 text-white"
                       onClick={async () => {
                         setAnsweringKey(key)
                         try {
@@ -263,10 +283,10 @@ export function PopoverPanel({
         {snapshot.failedAutomations.map((run) => (
           <div
             key={run.id}
-            className="flex items-center justify-between gap-2 rounded-2xl border border-[#C96A6A]/35 bg-black/30 px-3 py-2.5"
+            className="flex items-center justify-between gap-2 rounded-2xl border border-[#EF4444]/40 bg-black/30 px-3 py-2.5"
           >
             <div className="flex min-w-0 items-center gap-2">
-              <HugeiconsIcon icon={Alert02Icon} className="size-4 shrink-0 text-[#C96A6A]" />
+              <HugeiconsIcon icon={Alert02Icon} className="size-4 shrink-0 text-[#EF4444]" />
               <div className="min-w-0">
                 <div className="truncate text-xs font-semibold text-white">{run.name}</div>
                 <div className="truncate text-[11px] text-white/60">
@@ -274,29 +294,64 @@ export function PopoverPanel({
                 </div>
               </div>
             </div>
-            <span className="shrink-0 text-[11px] text-[#FDF0F0]">失败</span>
+            <span className="shrink-0 text-[11px] text-[#FEF2F2]">异常</span>
           </div>
         ))}
 
         {workingAgents.length > 0 && (
-          <div className="flex flex-col gap-1.5 rounded-2xl border border-white/10 bg-black/22 px-3 py-2.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#8ECBF0]">
-              <HugeiconsIcon icon={Loading03Icon} className="size-3.5 animate-spin" />
-              <span>执行中的 Agent ({workingAgents.length})</span>
-            </div>
-            {workingAgents.map((agent) => (
-              <div
-                key={agent.key}
-                className="flex items-center justify-between gap-2 text-xs text-white/80"
-              >
-                <span className="truncate">
-                  {agent.workspaceName} · {agent.title}
-                </span>
-                <span className="shrink-0 text-[11px] text-white/50">
-                  {formatRelativeTime(agent.stateStartedAt || agent.updatedAt, now)}
-                </span>
+          <div className="flex flex-col gap-2 rounded-2xl border border-[#F59E0B]/35 bg-black/28 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[#FBBF24]">
+                <HugeiconsIcon icon={Loading03Icon} className="size-3.5 animate-spin text-[#F59E0B]" />
+                <span>正在运行的 Agent 线程 ({workingAgents.length})</span>
               </div>
-            ))}
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: `${NIPPON_COLORS.working.hex}30`,
+                  color: NIPPON_COLORS.working.text,
+                  border: `1px solid ${NIPPON_COLORS.working.hex}66`,
+                }}
+              >
+                运行中
+              </span>
+            </div>
+            <div className="flex flex-col gap-2">
+              {workingAgents.map((agent) => (
+                <div
+                  key={agent.key}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/5 px-2.5 py-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 truncate text-xs font-semibold text-white">
+                      <span className="size-1.5 shrink-0 rounded-full bg-[#F59E0B] shadow-[0_0_6px_#F59E0B]" />
+                      <span className="truncate">{agent.workspaceName}</span>
+                      {agent.agent && (
+                        <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-normal text-white/75">
+                          {agent.agent}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-white/60">
+                      <span className="truncate">{agent.title}</span>
+                      <span className="shrink-0">
+                        {formatRelativeTime(agent.stateStartedAt || agent.updatedAt, now)}
+                      </span>
+                    </div>
+                  </div>
+                  {(agent.workspaceId || agent.terminalId) && (
+                    <button
+                      type="button"
+                      onClick={() => void onFocusAgent(agent.workspaceId, agent.terminalId)}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[#F59E0B]/45 bg-[#F59E0B]/20 px-2 py-1 text-[11px] font-medium text-[#FFF7E6] transition-colors hover:bg-[#F59E0B]/35 active:bg-[#F59E0B]/45"
+                    >
+                      <HugeiconsIcon icon={Terminal} className="size-3" />
+                      <span>查看</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -324,6 +379,6 @@ export function PopoverPanel({
           </div>
         )}
       </div>
-    </GlassCard>
+    </DesktopGlassSurface>
   )
 }

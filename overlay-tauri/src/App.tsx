@@ -20,8 +20,10 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { ContextMenu } from '@/components/ContextMenu'
+import { DesktopGlassSurface } from '@/components/DesktopGlassSurface'
 import { PopoverPanel } from '@/components/PopoverPanel'
 import { GlassButton } from '@/components/liquid-glass'
+import { requestBackdropCapture } from '@/lib/desktop-liquid-glass'
 import {
   GlassToast,
   GlassToastAction,
@@ -39,6 +41,7 @@ import {
   computeInwardWindowBounds,
   defaultTopRightLayout,
   loadCapsuleLayout,
+  peekSavedAnchor,
   resolveEffectiveOrientation,
   saveCapsuleLayout,
 } from '@/lib/layout'
@@ -56,6 +59,9 @@ interface ActiveToastEntry {
   hasOptions: boolean
 }
 
+type SurfaceKind = 'none' | 'popover' | 'context'
+const SURFACE_EXIT_MS = 145
+
 export function App() {
   const [smokeTestMode, setSmokeTestMode] = useState<boolean | null>(null)
   const [workArea, setWorkArea] = useState<WorkArea>(FALLBACK_WORK_AREA)
@@ -64,14 +70,21 @@ export function App() {
   )
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [contextMenuOpen, setContextMenuOpen] = useState(false)
+  const [renderedSurface, setRenderedSurface] = useState<SurfaceKind>('none')
+  const [surfaceClosing, setSurfaceClosing] = useState(false)
   const [activeToasts, setActiveToasts] = useState<ActiveToastEntry[]>([])
   const [now, setNow] = useState(() => Date.now())
   const [windowShown, setWindowShown] = useState(false)
+  const [orcaForeground, setOrcaForeground] = useState(false)
 
   const workAreaRef = useRef(workArea)
   workAreaRef.current = workArea
   const lastBoundsKeyRef = useRef('')
   const latestBoundsRef = useRef<LogicalBounds | null>(null)
+  const boundsInFlightRef = useRef(false)
+  const pendingBoundsRef = useRef<LogicalBounds | null>(null)
+  const boundsRafRef = useRef<number | null>(null)
+  const surfaceExitTimerRef = useRef<number | null>(null)
   const dragStateRef = useRef<{
     active: boolean
     moved: boolean
@@ -106,18 +119,22 @@ export function App() {
 
       const isSmoke = await invoke<boolean>('is_smoke_test').catch(() => false)
       if (cancelled) return
-      setSmokeTestMode(isSmoke)
-
       if (isSmoke) {
+        setSmokeTestMode(true)
         // Hidden offline smoke test: signal Rust immediately without showing a window.
         await invoke('frontend_ready').catch(() => {})
         return
       }
 
-      const wa = await invoke<WorkArea>('get_work_area').catch(() => FALLBACK_WORK_AREA)
+      const saved = peekSavedAnchor()
+      const wa = await invoke<WorkArea>(
+        'get_work_area',
+        saved ? { x: saved.x, y: saved.y } : {}
+      ).catch(() => FALLBACK_WORK_AREA)
       if (cancelled) return
       setWorkArea(wa)
       setLayout(loadCapsuleLayout(wa))
+      setSmokeTestMode(false)
     }
 
     void init()
@@ -207,11 +224,22 @@ export function App() {
   )
 
   const handleResetPosition = useCallback(() => {
-    const reset = defaultTopRightLayout(workAreaRef.current, 'auto')
-    setLayout(reset)
-    saveCapsuleLayout(reset)
-    setPopoverOpen(false)
-    setContextMenuOpen(false)
+    const applyReset = (wa: WorkArea) => {
+      setWorkArea(wa)
+      workAreaRef.current = wa
+      const reset = defaultTopRightLayout(wa, 'auto')
+      setLayout(reset)
+      saveCapsuleLayout(reset)
+      setPopoverOpen(false)
+      setContextMenuOpen(false)
+    }
+    if (isTauriRuntime()) {
+      void invoke<WorkArea>('get_work_area')
+        .then(applyReset)
+        .catch(() => applyReset(workAreaRef.current))
+      return
+    }
+    applyReset(workAreaRef.current)
   }, [])
 
   const handleHandshakeReady = useCallback(() => {
@@ -252,12 +280,17 @@ export function App() {
       const u3 = await listen('tray-reset-position', () => {
         handleResetPosition()
       })
+      const u4 = await listen('outside-click', () => {
+        setPopoverOpen(false)
+        setContextMenuOpen(false)
+      })
       if (!active) {
         u1()
         u2()
         u3()
+        u4()
       } else {
-        unlisteners.push(u1, u2, u3)
+        unlisteners.push(u1, u2, u3, u4)
       }
     })()
 
@@ -267,14 +300,82 @@ export function App() {
     }
   }, [smokeTestMode, handleResetPosition])
 
+  const desiredSurface: SurfaceKind = popoverOpen
+    ? 'popover'
+    : contextMenuOpen
+      ? 'context'
+      : 'none'
+
+  useEffect(() => {
+    if (surfaceExitTimerRef.current !== null) {
+      window.clearTimeout(surfaceExitTimerRef.current)
+      surfaceExitTimerRef.current = null
+    }
+
+    if (desiredSurface !== 'none') {
+      setRenderedSurface(desiredSurface)
+      setSurfaceClosing(false)
+      return
+    }
+
+    if (renderedSurface !== 'none') {
+      setSurfaceClosing(true)
+      surfaceExitTimerRef.current = window.setTimeout(() => {
+        surfaceExitTimerRef.current = null
+        setRenderedSurface('none')
+        setSurfaceClosing(false)
+      }, SURFACE_EXIT_MS)
+    }
+
+    return () => {
+      if (surfaceExitTimerRef.current !== null) {
+        window.clearTimeout(surfaceExitTimerRef.current)
+        surfaceExitTimerRef.current = null
+      }
+    }
+  }, [desiredSurface, renderedSurface])
+
+  // Check if Orca is the foreground window whenever a completion tint is active,
+  // so interacting with an agent directly inside Orca never flashes green.
+  const hasSuccessWindow = now <= snapshot.recentSuccessUntil
+  useEffect(() => {
+    if (!isTauriRuntime() || !windowShown || smokeTestMode !== false) return
+    if (!hasSuccessWindow) {
+      setOrcaForeground(false)
+      return
+    }
+    let cancelled = false
+    const check = () => {
+      void invoke<boolean>('is_orca_foreground')
+        .then((fg) => {
+          if (!cancelled) setOrcaForeground(fg)
+        })
+        .catch(() => {})
+    }
+    check()
+    const id = window.setInterval(check, 500)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [hasSuccessWindow, snapshot.recentSuccessUntil, windowShown, smokeTestMode])
+
+  const effectiveSnapshot = useMemo(
+    () =>
+      orcaForeground && snapshot.recentSuccessUntil > 0
+        ? { ...snapshot, recentSuccessUntil: 0 }
+        : snapshot,
+    [snapshot, orcaForeground]
+  )
+
   const microDot = isIdleMicroDot(
-    snapshot,
+    effectiveSnapshot,
     now,
-    popoverOpen,
-    contextMenuOpen,
+    renderedSurface === 'popover',
+    renderedSurface === 'context',
     activeToasts.length
   )
-  const toneKey = resolveCapsuleTone(snapshot, now)
+  const toneKey = resolveCapsuleTone(effectiveSnapshot, now)
   const tone = NIPPON_COLORS[toneKey]
 
   const orientation = useMemo(
@@ -294,15 +395,21 @@ export function App() {
       ? WINDOW_SIZES.capsuleVertical
       : WINDOW_SIZES.capsuleHorizontal
 
+  const isVertical = !microDot && orientation === 'vertical'
+
   const targetWindowSize = useMemo(() => {
-    if (popoverOpen) return WINDOW_SIZES.popoverOpen
-    if (contextMenuOpen) return WINDOW_SIZES.contextMenu
+    if (renderedSurface === 'popover') {
+      return isVertical ? WINDOW_SIZES.popoverBeside : WINDOW_SIZES.popoverOpen
+    }
+    if (renderedSurface === 'context') {
+      return isVertical ? WINDOW_SIZES.contextMenuBeside : WINDOW_SIZES.contextMenu
+    }
     if (activeToasts.length > 0) {
       const hasOptions = activeToasts.some((t) => t.hasOptions)
       return hasOptions ? WINDOW_SIZES.toastNeedsYou : WINDOW_SIZES.toastNormal
     }
     return capsuleSize
-  }, [popoverOpen, contextMenuOpen, activeToasts, capsuleSize])
+  }, [renderedSurface, isVertical, activeToasts, capsuleSize])
 
   const { bounds, growLeft, growUp } = useMemo(
     () =>
@@ -328,21 +435,82 @@ export function App() {
 
   latestBoundsRef.current = bounds
 
-  // Synchronize atomic single-window OS bounds whenever layout or UI state changes.
+  // Single-flight coalesced OS bounds sync so rapid clicks never flood the Tauri IPC queue.
   useEffect(() => {
     if (!isTauriRuntime() || !windowShown || smokeTestMode !== false) return
     const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
     if (key === lastBoundsKeyRef.current) return
     lastBoundsKeyRef.current = key
-    void invoke('set_window_bounds', {
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-    }).catch(() => {})
+    pendingBoundsRef.current = bounds
+
+    const flush = () => {
+      if (boundsInFlightRef.current) return
+      const next = pendingBoundsRef.current
+      if (!next) return
+      pendingBoundsRef.current = null
+      boundsInFlightRef.current = true
+      void invoke('set_window_bounds', {
+        x: next.x,
+        y: next.y,
+        width: next.width,
+        height: next.height,
+      })
+        .catch(() => {})
+        .finally(() => {
+          boundsInFlightRef.current = false
+          void requestBackdropCapture()
+          if (pendingBoundsRef.current) {
+            flush()
+          }
+        })
+    }
+
+    if (boundsRafRef.current === null) {
+      boundsRafRef.current = window.requestAnimationFrame(() => {
+        boundsRafRef.current = null
+        flush()
+      })
+    }
   }, [bounds, windowShown, smokeTestMode])
 
+  // Notify Rust when a surface is open so clicks anywhere outside the HWND collapse it.
+  useEffect(() => {
+    if (!isTauriRuntime() || !windowShown || smokeTestMode !== false) return
+    const open = popoverOpen || contextMenuOpen
+    void invoke('set_surface_open', { open }).catch(() => {})
+    return () => {
+      if (open) {
+        void invoke('set_surface_open', { open: false }).catch(() => {})
+      }
+    }
+  }, [popoverOpen, contextMenuOpen, windowShown, smokeTestMode])
+
+  // Refresh real desktop backdrop texture behind the window while active/open.
+  useEffect(() => {
+    if (!isTauriRuntime() || !windowShown || smokeTestMode !== false) return
+    void requestBackdropCapture()
+    if (microDot && renderedSurface === 'none' && activeToasts.length === 0) return
+    const timer = window.setInterval(() => {
+      void requestBackdropCapture()
+    }, 300)
+    return () => window.clearInterval(timer)
+  }, [windowShown, smokeTestMode, microDot, renderedSurface, activeToasts.length])
+
+  useEffect(() => {
+    return () => {
+      if (boundsRafRef.current !== null) {
+        window.cancelAnimationFrame(boundsRafRef.current)
+        boundsRafRef.current = null
+      }
+      if (rafMoveRef.current !== null) {
+        window.cancelAnimationFrame(rafMoveRef.current)
+        rafMoveRef.current = null
+      }
+    }
+  }, [])
+
   const handlePointerDown = (ev: ReactPointerEvent<HTMLDivElement>) => {
+    ev.stopPropagation()
     if (ev.button !== 0 || popoverOpen || contextMenuOpen) return
     dragStateRef.current = {
       active: true,
@@ -353,7 +521,6 @@ export function App() {
       originAnchorX: layout.anchorX,
       originAnchorY: layout.anchorY,
     }
-    ev.currentTarget.setPointerCapture(ev.pointerId)
   }
 
   const handlePointerMove = (ev: ReactPointerEvent<HTMLDivElement>) => {
@@ -363,6 +530,45 @@ export function App() {
     const dy = ev.screenY - drag.startScreenY
     if (!drag.moved && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
       drag.moved = true
+      suppressNextClickRef.current = true
+
+      if (isTauriRuntime()) {
+        // Hand off to native Win32 120Hz global cursor polling so WS_EX_NOACTIVATE
+        // drags smoothly across all monitors without losing capture.
+        drag.active = false
+        dragStateRef.current = null
+        void invoke<{ bounds: LogicalBounds; workArea: WorkArea } | null>('start_capsule_drag')
+          .then((result) => {
+            if (result) {
+              setWorkArea(result.workArea)
+              workAreaRef.current = result.workArea
+              const clamped = clampAnchorToWorkArea(
+                result.bounds.x,
+                result.bounds.y,
+                capsuleSize.width,
+                capsuleSize.height,
+                result.workArea
+              )
+              setLayout((prev) => {
+                const updated: CapsuleLayoutState = {
+                  ...prev,
+                  anchorX: clamped.anchorX,
+                  anchorY: clamped.anchorY,
+                }
+                saveCapsuleLayout(updated)
+                return updated
+              })
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            void requestBackdropCapture()
+            window.setTimeout(() => {
+              suppressNextClickRef.current = false
+            }, 160)
+          })
+        return
+      }
     }
     if (!drag.moved) return
 
@@ -391,8 +597,12 @@ export function App() {
     const drag = dragStateRef.current
     if (!drag || drag.pointerId !== ev.pointerId) return
     dragStateRef.current = null
-    if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
-      ev.currentTarget.releasePointerCapture(ev.pointerId)
+    try {
+      if (ev.currentTarget.hasPointerCapture(ev.pointerId)) {
+        ev.currentTarget.releasePointerCapture(ev.pointerId)
+      }
+    } catch {
+      // Ignore already-released pointer IDs.
     }
 
     if (drag.moved) {
@@ -428,33 +638,49 @@ export function App() {
     })
   }
 
-  if (smokeTestMode !== false) {
+  // Keep the DOM empty until Rust confirms frontend_ready and shows the window,
+  // so WebGL2 shader compilation in GlassLayer never blocks the startup handshake.
+  if (smokeTestMode !== false || !windowShown) {
     return null
   }
 
-  const isVertical = !microDot && orientation === 'vertical'
   const showSuccessTick =
     !microDot &&
+    !orcaForeground &&
     snapshot.counts.failures === 0 &&
     snapshot.counts.waiting === 0 &&
     snapshot.counts.working === 0 &&
     now <= snapshot.recentSuccessUntil
 
-  const capsuleStyle: CSSProperties = {
-    '--glass-tint': tone.hex,
-    backgroundColor: microDot ? `${NIPPON_COLORS.idle.hex}B3` : `${tone.hex}47`,
-    borderColor: microDot ? 'rgba(255,255,255,0.22)' : `${tone.hex}99`,
-    boxShadow: microDot
-      ? '0 2px 8px rgba(0, 0, 0, 0.22)'
-      : `0 6px 20px ${tone.glow}, inset 0 1px 0 rgba(255, 255, 255, 0.22)`,
+  const flexDirection = isVertical
+    ? growLeft
+      ? 'flex-row-reverse'
+      : 'flex-row'
+    : growUp
+      ? 'flex-col-reverse'
+      : 'flex-col'
+  const alignItems = isVertical
+    ? growUp
+      ? 'items-end'
+      : 'items-start'
+    : growLeft
+      ? 'items-end'
+      : 'items-start'
+  const surfaceMotionStyle: CSSProperties = {
+    transformOrigin: `${growLeft ? 'right' : 'left'} ${growUp ? 'bottom' : 'top'}`,
+    '--overlay-enter-y': isVertical ? '0px' : growUp ? '6px' : '-6px',
   } as CSSProperties
-
-  const flexDirection = growUp ? 'flex-col-reverse' : 'flex-col'
-  const alignItems = growLeft ? 'items-end' : 'items-start'
+  const surfaceAnimClass = surfaceClosing ? 'overlay-surface-exit' : 'overlay-surface-enter'
 
   return (
     <div
       className={`relative flex h-screen w-screen overflow-hidden bg-transparent p-1.5 ${flexDirection} ${alignItems} gap-2`}
+      onPointerDown={() => {
+        if (popoverOpen || contextMenuOpen) {
+          setPopoverOpen(false)
+          setContextMenuOpen(false)
+        }
+      }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {/* Outer-corner pinned capsule trigger (never shifts when window grows inward) */}
@@ -467,77 +693,103 @@ export function App() {
         onPointerCancel={finishDrag}
         onContextMenu={handleCapsuleContextMenu}
       >
-        <GlassButton
-          size="sm"
-          pull={false}
-          aria-label="Orca 通知胶囊"
-          style={capsuleStyle}
-          onClick={handleCapsuleClick}
+        <DesktopGlassSurface
+          interactive={true}
+          radius={999}
+          bezel={microDot ? 6 : 8}
+          refract={microDot ? 4 : 8}
+          dispersion={microDot ? 0.25 : 0.68}
+          blur={microDot ? 0.004 : 0.008}
+          tintHex={toneKey === 'idle' ? '#16181D' : tone.hex}
+          tintAlpha={microDot ? 0.45 : toneKey === 'idle' ? 0.34 : 0.30}
+          style={{
+            boxShadow: microDot
+              ? '0 2px 8px rgba(0, 0, 0, 0.28)'
+              : `0 4px 14px ${tone.glow}, 0 1px 4px rgba(0, 0, 0, 0.28)`,
+          }}
           className={
             microDot
-              ? '!h-[14px] !w-[14px] !min-h-0 !min-w-0 !gap-0 !rounded-full !p-0 opacity-25 transition-all duration-300 hover:opacity-75'
+              ? 'h-[14px] w-[14px] opacity-40 transition-opacity duration-200 hover:opacity-90'
               : isVertical
-                ? '!h-[118px] !w-[34px] !flex-col !gap-1.5 !rounded-full !px-1 !py-2 text-xs text-white transition-all duration-300'
-                : '!h-[34px] !min-w-[118px] !gap-2 !rounded-full !px-3 text-xs text-white transition-all duration-300'
+                ? 'h-[59px] w-[18px]'
+                : 'h-[18px] min-w-[59px]'
           }
         >
-          {microDot ? (
-            <span aria-hidden className="block size-full rounded-full" />
-          ) : (
-            <span
-              className={`inline-flex items-center justify-center ${
-                isVertical ? 'flex-col gap-1.5' : 'flex-row gap-2'
-              }`}
-            >
+          <button
+            type="button"
+            aria-label="Orca 通知胶囊"
+            onClick={handleCapsuleClick}
+            className={
+              microDot
+                ? 'flex h-full w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 outline-none'
+                : isVertical
+                  ? 'flex h-full w-full cursor-pointer flex-col items-center justify-center gap-0.5 border-0 bg-transparent px-0.5 py-1 text-[10px] leading-none font-semibold text-white outline-none select-none'
+                  : 'flex h-full w-full cursor-pointer flex-row items-center justify-center gap-1 border-0 bg-transparent px-1.5 text-[10px] leading-none font-semibold text-white outline-none select-none'
+            }
+          >
+            {microDot ? (
+              <span aria-hidden className="block size-full rounded-full" />
+            ) : (
               <span
-                aria-hidden
-                className="size-2 shrink-0 rounded-full"
-                style={{
-                  backgroundColor: tone.hex,
-                  boxShadow: `0 0 8px ${tone.hex}`,
-                }}
-              />
-              {snapshot.counts.failures > 0 && (
-                <span className="inline-flex items-center gap-0.5 font-semibold text-[#FDF0F0]">
-                  <HugeiconsIcon icon={Alert02Icon} className="size-3.5 text-[#C96A6A]" />
-                  <span>{snapshot.counts.failures}</span>
-                </span>
-              )}
-              {snapshot.counts.waiting > 0 && (
-                <span className="inline-flex items-center gap-0.5 font-semibold text-[#FFF7EB]">
-                  <HugeiconsIcon icon={Notification01Icon} className="size-3.5 text-[#E9B36D]" />
-                  <span>{snapshot.counts.waiting}</span>
-                </span>
-              )}
-              {snapshot.counts.working > 0 && (
-                <span className="inline-flex items-center gap-0.5 font-semibold text-[#ECF7FD]">
-                  <HugeiconsIcon
-                    icon={Loading03Icon}
-                    className="size-3.5 animate-spin text-[#38A1DB]"
-                  />
-                  <span>{snapshot.counts.working}</span>
-                </span>
-              )}
-              {showSuccessTick && (
-                <span className="inline-flex items-center gap-1 font-medium text-[#EFFAF6]">
-                  <HugeiconsIcon
-                    icon={CheckmarkCircle02Icon}
-                    className="size-3.5 text-[#7EBEAB]"
-                  />
-                  {!isVertical && <span>完成</span>}
-                </span>
-              )}
-              {snapshot.muted && (
-                <HugeiconsIcon icon={NotificationOff01Icon} className="size-3.5 opacity-75" />
-              )}
-            </span>
-          )}
-        </GlassButton>
+                className={`inline-flex items-center justify-center drop-shadow-[0_1px_2px_rgba(0,0,0,0.45)] ${
+                  isVertical ? 'flex-col gap-0.5' : 'flex-row gap-1'
+                }`}
+              >
+                <span
+                  aria-hidden
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor: tone.hex,
+                    boxShadow: `0 0 6px ${tone.hex}`,
+                  }}
+                />
+                {snapshot.counts.failures > 0 && (
+                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#FEF2F2]">
+                    <HugeiconsIcon icon={Alert02Icon} className="size-2.5 text-[#EF4444]" />
+                    <span>{snapshot.counts.failures}</span>
+                  </span>
+                )}
+                {snapshot.counts.waiting > 0 && (
+                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#EFF6FF]">
+                    <HugeiconsIcon icon={Notification01Icon} className="size-2.5 text-[#3B82F6]" />
+                    <span>{snapshot.counts.waiting}</span>
+                  </span>
+                )}
+                {snapshot.counts.working > 0 && (
+                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#FFF7E6]">
+                    <HugeiconsIcon
+                      icon={Loading03Icon}
+                      className="size-2.5 animate-spin text-[#F59E0B]"
+                    />
+                    <span>{snapshot.counts.working}</span>
+                  </span>
+                )}
+                {showSuccessTick && (
+                  <span className="inline-flex items-center gap-0.5 font-medium text-[#ECFDF3]">
+                    <HugeiconsIcon
+                      icon={CheckmarkCircle02Icon}
+                      className="size-2.5 text-[#22C55E]"
+                    />
+                    {!isVertical && <span>完成</span>}
+                  </span>
+                )}
+                {snapshot.muted && (
+                  <HugeiconsIcon icon={NotificationOff01Icon} className="size-2.5 opacity-75" />
+                )}
+              </span>
+            )}
+          </button>
+        </DesktopGlassSurface>
       </div>
 
       {/* Inward-unfolded Liquid Glass notification popover */}
-      {popoverOpen && (
-        <div className="shrink-0" onPointerDown={(e) => e.stopPropagation()}>
+      {renderedSurface === 'popover' && (
+        <div
+          key="surface-popover"
+          className={`shrink-0 ${surfaceAnimClass}`}
+          style={surfaceMotionStyle}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
           <PopoverPanel
             snapshot={snapshot}
             connected={connected}
@@ -551,10 +803,14 @@ export function App() {
       )}
 
       {/* Inward-unfolded right-click context menu */}
-      {contextMenuOpen && (
-        <div className="shrink-0">
+      {renderedSurface === 'context' && (
+        <div
+          key="surface-context"
+          className={`shrink-0 ${surfaceAnimClass}`}
+          style={surfaceMotionStyle}
+        >
           <ContextMenu
-            open={contextMenuOpen}
+            open={true}
             orientationLock={layout.orientationLock}
             muted={snapshot.muted}
             onSelectOrientation={handleSelectOrientation}
@@ -619,7 +875,7 @@ export function App() {
                           size="sm"
                           material="tinted"
                           pull={false}
-                          className="h-7 bg-[#E9B36D]/85 px-2.5 text-xs text-neutral-950"
+                          className="h-7 bg-[#3B82F6]/85 px-2.5 text-xs text-white"
                           onClick={async () => {
                             await actionsRef.current.answerBotItem(
                               payload.itemNumber as number,

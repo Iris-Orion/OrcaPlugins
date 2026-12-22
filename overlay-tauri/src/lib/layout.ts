@@ -14,12 +14,14 @@ export const CAPSULE_STORAGE_KEY = 'orca-liquid-notify:capsule-layout:v2'
 
 export const WINDOW_SIZES = {
   microDot: { width: 28, height: 28 },
-  capsuleHorizontal: { width: 132, height: 44 },
-  capsuleVertical: { width: 44, height: 132 },
-  contextMenu: { width: 200, height: 240 },
+  capsuleHorizontal: { width: 72, height: 30 },
+  capsuleVertical: { width: 30, height: 72 },
+  contextMenu: { width: 204, height: 274 },
+  contextMenuBeside: { width: 230, height: 244 },
   toastNormal: { width: 348, height: 200 },
   toastNeedsYou: { width: 348, height: 280 },
-  popoverOpen: { width: 368, height: 432 },
+  popoverOpen: { width: 368, height: 424 },
+  popoverBeside: { width: 382, height: 400 },
 } as const
 
 export const FALLBACK_WORK_AREA: WorkArea = {
@@ -56,6 +58,30 @@ export function defaultTopRightLayout(
     anchorX: Math.max(wa.x + 12, Math.round(wa.x + wa.width - defaultW - 24)),
     anchorY: Math.round(wa.y + 18),
     orientationLock,
+  }
+}
+
+export function peekSavedAnchor(): { x: number; y: number } | null {
+  try {
+    const raw = window.localStorage.getItem(CAPSULE_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<CapsuleLayoutState> & { x?: number; y?: number }
+    const x =
+      typeof parsed.anchorX === 'number' && Number.isFinite(parsed.anchorX)
+        ? parsed.anchorX
+        : typeof parsed.x === 'number' && Number.isFinite(parsed.x)
+          ? parsed.x
+          : null
+    const y =
+      typeof parsed.anchorY === 'number' && Number.isFinite(parsed.anchorY)
+        ? parsed.anchorY
+        : typeof parsed.y === 'number' && Number.isFinite(parsed.y)
+          ? parsed.y
+          : null
+    if (x === null || y === null) return null
+    return { x, y }
+  } catch {
+    return null
   }
 }
 

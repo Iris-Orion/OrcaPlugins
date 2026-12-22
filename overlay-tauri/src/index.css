@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   html,
@@ -14,4 +15,37 @@
     -webkit-user-select: none;
     font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   }
+}
+
+@keyframes overlay-surface-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, var(--overlay-enter-y, -6px), 0) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes overlay-surface-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, var(--overlay-enter-y, -6px), 0) scale(0.94);
+  }
+}
+
+.overlay-surface-enter {
+  animation: overlay-surface-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.overlay-surface-exit {
+  animation: overlay-surface-out 140ms cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
+  will-change: transform, opacity;
 }
