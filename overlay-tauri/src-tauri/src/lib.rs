@@ -588,6 +588,13 @@ pub fn run() {
                     true,
                     None::<&str>,
                 )?;
+                let remote_item = MenuItem::with_id(
+                    app,
+                    "toggle-remote",
+                    "显示 / 隐藏远程服务器",
+                    true,
+                    None::<&str>,
+                )?;
                 let reset_item = MenuItem::with_id(
                     app,
                     "reset-position",
@@ -603,8 +610,10 @@ pub fn run() {
                     None::<&str>,
                 )?;
 
-                let menu =
-                    Menu::with_items(app, &[&toggle_item, &mute_item, &reset_item, &quit_item])?;
+                let menu = Menu::with_items(
+                    app,
+                    &[&toggle_item, &remote_item, &mute_item, &reset_item, &quit_item],
+                )?;
 
                 let mut tray_builder = TrayIconBuilder::with_id("orca-liquid-tray")
                     .menu(&menu)
@@ -613,6 +622,9 @@ pub fn run() {
                     .on_menu_event(|app_handle, event| match event.id.as_ref() {
                         "toggle-panel" => {
                             let _ = app_handle.emit("tray-toggle-panel", ());
+                        }
+                        "toggle-remote" => {
+                            let _ = app_handle.emit("tray-toggle-remote", ());
                         }
                         "toggle-mute" => {
                             let _ = app_handle.emit("tray-toggle-mute", ());

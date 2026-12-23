@@ -1,6 +1,7 @@
 import { HugeiconsIcon } from '@hugeicons/react'
 import {
   Cancel01Icon,
+  Globe02Icon,
   LayoutLeftIcon,
   LayoutTopIcon,
   NotificationOff01Icon,
@@ -16,8 +17,10 @@ interface ContextMenuProps {
   open: boolean
   orientationLock: OrientationLock
   muted: boolean
+  showRemote: boolean
   onSelectOrientation: (lock: OrientationLock) => void
   onToggleMute: () => void
+  onToggleRemote: () => void
   onResetPosition: () => void
   onHardExit: () => void
   onClose: () => void
@@ -27,8 +30,10 @@ export function ContextMenu({
   open,
   orientationLock,
   muted,
+  showRemote,
   onSelectOrientation,
   onToggleMute,
+  onToggleRemote,
   onResetPosition,
   onHardExit,
   onClose,
@@ -84,11 +89,21 @@ export function ContextMenu({
       },
     },
     {
+      key: 'remote',
+      label: '显示远程服务器',
+      icon: Globe02Icon,
+      active: showRemote,
+      dividerBefore: true,
+      action: () => {
+        onToggleRemote()
+        onClose()
+      },
+    },
+    {
       key: 'mute',
       label: '静音弹窗',
       icon: NotificationOff01Icon,
       active: muted,
-      dividerBefore: true,
       action: () => {
         onToggleMute()
         onClose()

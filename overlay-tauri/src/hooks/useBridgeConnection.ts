@@ -4,6 +4,7 @@ import type { BridgeConfig, BridgeSnapshot, ToastEventPayload } from '@/types'
 
 const EMPTY_SNAPSHOT: BridgeSnapshot = {
   muted: false,
+  showRemote: true,
   recentSuccessUntil: 0,
   counts: {
     working: 0,
@@ -218,6 +219,17 @@ export function useBridgeConnection({
     [postAction]
   )
 
+  const toggleRemote = useCallback(
+    async (showRemote?: boolean) => {
+      const payload = typeof showRemote === 'boolean' ? { showRemote } : {}
+      const res = await postAction('/action/toggle-remote', payload)
+      if (typeof res.showRemote === 'boolean') {
+        setSnapshot((prev) => ({ ...prev, showRemote: res.showRemote as boolean }))
+      }
+    },
+    [postAction]
+  )
+
   const hardExitOverlay = useCallback(() => {
     if (isTauriRuntime()) {
       void invoke('hard_exit_overlay').catch(() => {})
@@ -230,6 +242,7 @@ export function useBridgeConnection({
     focusAgent,
     answerBotItem,
     toggleMute,
+    toggleRemote,
     hardExitOverlay,
   }
 }

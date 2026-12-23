@@ -104,10 +104,12 @@ export function App() {
       environment?: string | null
     ) => Promise<void>
     toggleMute: () => Promise<void>
+    toggleRemote: () => Promise<void>
   }>({
     focusAgent: async () => {},
     answerBotItem: async () => {},
     toggleMute: async () => {},
+    toggleRemote: async () => {},
   })
 
   // Detect --smoke-test mode and load primary monitor work area immediately on mount.
@@ -257,15 +259,22 @@ export function App() {
       .catch(() => {})
   }, [])
 
-  const { snapshot, connected, focusAgent, answerBotItem, toggleMute, hardExitOverlay } =
-    useBridgeConnection({
+  const {
+    snapshot,
+    connected,
+    focusAgent,
+    answerBotItem,
+    toggleMute,
+    toggleRemote,
+    hardExitOverlay,
+  } = useBridgeConnection({
       enabled: smokeTestMode === false,
       onToast: handleIncomingToast,
       onResetPosition: handleResetPosition,
       onHandshakeReady: handleHandshakeReady,
     })
 
-  actionsRef.current = { focusAgent, answerBotItem, toggleMute }
+  actionsRef.current = { focusAgent, answerBotItem, toggleMute, toggleRemote }
 
   // Subscribe to Windows system tray menu events.
   useEffect(() => {
@@ -281,6 +290,9 @@ export function App() {
       const u2 = await listen('tray-toggle-mute', () => {
         void actionsRef.current.toggleMute()
       })
+      const u2b = await listen('tray-toggle-remote', () => {
+        void actionsRef.current.toggleRemote()
+      })
       const u3 = await listen('tray-reset-position', () => {
         handleResetPosition()
       })
@@ -291,10 +303,11 @@ export function App() {
       if (!active) {
         u1()
         u2()
+        u2b()
         u3()
         u4()
       } else {
-        unlisteners.push(u1, u2, u3, u4)
+        unlisteners.push(u1, u2, u2b, u3, u4)
       }
     })()
 
@@ -801,6 +814,7 @@ export function App() {
             onFocusAgent={focusAgent}
             onAnswerBotItem={answerBotItem}
             onToggleMute={() => toggleMute()}
+            onToggleRemote={() => toggleRemote()}
             onClose={() => setPopoverOpen(false)}
           />
         </div>
@@ -817,9 +831,13 @@ export function App() {
             open={true}
             orientationLock={layout.orientationLock}
             muted={snapshot.muted}
+            showRemote={snapshot.showRemote}
             onSelectOrientation={handleSelectOrientation}
             onToggleMute={() => {
               void toggleMute()
+            }}
+            onToggleRemote={() => {
+              void toggleRemote()
             }}
             onResetPosition={handleResetPosition}
             onHardExit={hardExitOverlay}

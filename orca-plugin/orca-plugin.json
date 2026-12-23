@@ -32,6 +32,10 @@
         "title": "Liquid Notify: Toggle Toast Mute"
       },
       {
+        "id": "liquidNotify.toggleRemote",
+        "title": "Liquid Notify: Toggle Remote Orca Servers"
+      },
+      {
         "id": "liquidNotify.resetPosition",
         "title": "Liquid Notify: Reset Capsule Position"
       }

@@ -6,6 +6,7 @@ import {
   CheckmarkCircle02Icon,
   Clock01Icon,
   GitBranchIcon,
+  Globe02Icon,
   Loading03Icon,
   Notification01Icon,
   NotificationOff01Icon,
@@ -29,6 +30,7 @@ interface PopoverPanelProps {
     environment?: string | null
   ) => Promise<void>
   onToggleMute: () => Promise<void>
+  onToggleRemote: () => Promise<void>
   onClose: () => void
 }
 
@@ -74,6 +76,7 @@ export function PopoverPanel({
   onFocusAgent,
   onAnswerBotItem,
   onToggleMute,
+  onToggleRemote,
   onClose,
 }: PopoverPanelProps) {
   const [answeringKey, setAnsweringKey] = useState<string | null>(null)
@@ -134,6 +137,21 @@ export function PopoverPanel({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <GlassButton
+            size="sm"
+            pull={false}
+            aria-label={snapshot.showRemote ? '隐藏远程服务器状态' : '显示远程服务器状态'}
+            title={snapshot.showRemote ? '远程服务器：已显示（点击隐藏）' : '远程服务器：已隐藏（点击显示）'}
+            className={`!h-8 !gap-1 !px-2 text-[11px] ${
+              snapshot.showRemote
+                ? '!border-[#3B82F6]/55 !bg-[#3B82F6]/25 !text-[#93C5FD]'
+                : '!border-white/15 !bg-white/5 !text-white/50'
+            }`}
+            onClick={() => onToggleRemote()}
+          >
+            <HugeiconsIcon icon={Globe02Icon} className="size-3.5" />
+            <span>远程</span>
+          </GlassButton>
           <GlassButton
             size="sm"
             pull={false}

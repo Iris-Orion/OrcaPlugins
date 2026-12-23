@@ -56,6 +56,7 @@ export interface BridgeCounts {
 
 export interface BridgeSnapshot {
   muted: boolean
+  showRemote: boolean
   recentSuccessUntil: number
   counts: BridgeCounts
   agents: AgentItem[]

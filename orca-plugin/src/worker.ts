@@ -70,6 +70,7 @@ interface ActiveSession {
   handshakeTimeoutMs: number
   cleanCloseRequested: boolean
   muted: boolean
+  showRemote: boolean
   recentSuccessUntil: number
   workspaces: Map<string, WorkspaceSummary>
   agents: Map<string, AgentItem>
@@ -164,6 +165,47 @@ function getBridgeFilePath(): string {
   return path.join(localAppData, 'orca-liquid-notify', 'bridge.json')
 }
 
+function getSettingsFilePath(): string {
+  return path.join(path.dirname(getBridgeFilePath()), 'settings.json')
+}
+
+function loadPersistedShowRemote(): boolean {
+  try {
+    const raw = fs.readFileSync(getSettingsFilePath(), 'utf8')
+    const parsed = parseJsonSafe(raw)
+    if (typeof parsed?.showRemote === 'boolean') {
+      return parsed.showRemote
+    }
+  } catch {
+    // Default to true when no settings file exists yet.
+  }
+  return true
+}
+
+function savePersistedShowRemote(showRemote: boolean): void {
+  try {
+    const filePath = getSettingsFilePath()
+    fs.mkdirSync(path.dirname(filePath), { recursive: true })
+    const existing = fs.existsSync(filePath)
+      ? (parseJsonSafe(fs.readFileSync(filePath, 'utf8')) ?? {})
+      : {}
+    const next = { ...existing, showRemote }
+    const tmp = `${filePath}.${randomUUID()}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    fs.renameSync(tmp, filePath)
+  } catch {
+    // Ignore settings write errors.
+  }
+}
+
+function isRemoteAgent(agent: AgentItem): boolean {
+  return Boolean(agent.hostLabel) || Boolean(agent.hostId && agent.hostId !== 'local')
+}
+
+function isRemoteEnv(env: string | null | undefined): boolean {
+  return Boolean(env && env !== 'local')
+}
+
 async function defaultRunOrcaCli(args: string[]): Promise<string> {
   const cliPath = resolveOrcaCliPath()
   const { stdout } = await execFileAsync(cliPath, args, {
@@ -203,7 +245,17 @@ function parseJsonSafe(raw: string): Record<string, unknown> | null {
 
 function buildSnapshot(session: ActiveSession): BridgeSnapshot {
   const now = session.now()
-  const agents = Array.from(session.agents.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+  const allAgents = Array.from(session.agents.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+  const agents = session.showRemote ? allAgents : allAgents.filter((a) => !isRemoteAgent(a))
+  const botItems = session.showRemote
+    ? session.botItems
+    : session.botItems.filter((item) => !isRemoteEnv(item.environment))
+  const runningAutomations = session.showRemote
+    ? session.runningAutomations
+    : session.runningAutomations.filter((run) => !isRemoteEnv(run.environment))
+  const failedAutomations = session.showRemote
+    ? session.failedAutomations
+    : session.failedAutomations.filter((run) => !isRemoteEnv(run.environment))
 
   let working = 0
   let waiting = 0
@@ -215,23 +267,24 @@ function buildSnapshot(session: ActiveSession): BridgeSnapshot {
     else if (agent.state === 'failure') failures += 1
   }
 
-  waiting += session.botItems.length
-  working += session.runningAutomations.length
-  failures += session.failedAutomations.length
+  waiting += botItems.length
+  working += runningAutomations.length
+  failures += failedAutomations.length
 
   return {
     muted: session.muted,
+    showRemote: session.showRemote,
     recentSuccessUntil: session.recentSuccessUntil,
     counts: {
       working,
       waiting,
       failures,
-      runningAutomations: session.runningAutomations.length,
+      runningAutomations: runningAutomations.length,
     },
     agents,
-    botItems: session.botItems,
-    runningAutomations: session.runningAutomations,
-    failedAutomations: session.failedAutomations,
+    botItems,
+    runningAutomations,
+    failedAutomations,
     updatedAt: now,
   }
 }
@@ -257,6 +310,9 @@ function broadcastSnapshot(session: ActiveSession): void {
 
 function emitToast(session: ActiveSession, payload: ToastEventPayload): void {
   if (session.muted) return
+  if (!session.showRemote && (Boolean(payload.hostLabel) || isRemoteEnv(payload.environment))) {
+    return
+  }
   broadcastSse(session, 'toast', payload)
 }
 
@@ -836,6 +892,9 @@ async function pollBotItems(session: ActiveSession): Promise<void> {
         const botName = bot.name as string
         const envName = resolveBotEnvironment(bot)
         nextReachableEnvs.add(envName)
+        if (!session.showRemote && isRemoteEnv(envName)) {
+          continue
+        }
         try {
           const itemRaw = await session.runOrcaCli([
             'bot',
@@ -956,7 +1015,7 @@ interface RawAutomationRun {
 
 async function pollAutomations(session: ActiveSession): Promise<void> {
   if (session.disposed) return
-  const envs = Array.from(session.reachableEnvironments)
+  const envs = session.showRemote ? Array.from(session.reachableEnvironments) : ['local']
   if (envs.length === 0) envs.push('local')
 
   const running: AutomationRunSummary[] = []
@@ -1051,6 +1110,20 @@ async function setMuted(session: ActiveSession, nextMuted: boolean): Promise<boo
   }
   broadcastSnapshot(session)
   return session.muted
+}
+
+async function setShowRemote(session: ActiveSession, nextShowRemote: boolean): Promise<boolean> {
+  session.showRemote = nextShowRemote
+  if (session.wroteBridgeFile) {
+    savePersistedShowRemote(nextShowRemote)
+  }
+  broadcastSnapshot(session)
+  if (nextShowRemote && !session.disposed) {
+    void syncWorkspacesAndAgents(session)
+    void pollBotItems(session)
+    void pollAutomations(session)
+  }
+  return session.showRemote
 }
 
 function isAuthorized(req: http.IncomingMessage, token: string): boolean {
@@ -1256,6 +1329,21 @@ async function startBridgeServer(
       return
     }
 
+    if (req.method === 'POST' && pathname === '/action/toggle-remote') {
+      void (async () => {
+        try {
+          const body = await readJsonBody(req)
+          const nextShowRemote =
+            typeof body.showRemote === 'boolean' ? body.showRemote : !session.showRemote
+          const showRemote = await setShowRemote(session, nextShowRemote)
+          sendJson(res, 200, { ok: true, showRemote })
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: String(err) })
+        }
+      })()
+      return
+    }
+
     sendJson(res, 404, { ok: false, error: 'not_found' })
   })
 
@@ -1352,6 +1440,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     handshakeTimeoutMs: overrides?.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
     cleanCloseRequested: false,
     muted: false,
+    showRemote: overrides?.writeBridgeFile === false ? true : loadPersistedShowRemote(),
     recentSuccessUntil: 0,
     workspaces: new Map(),
     agents: new Map(),
@@ -1405,6 +1494,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.commands.register('liquidNotify.toggleMute', async () => {
       const next = await setMuted(session, !session.muted)
       return next ? 'Liquid Notify muted' : 'Liquid Notify unmuted'
+    }),
+    orca.commands.register('liquidNotify.toggleRemote', async () => {
+      const next = await setShowRemote(session, !session.showRemote)
+      return next ? 'Liquid Notify: Remote servers shown' : 'Liquid Notify: Remote servers hidden'
     }),
     orca.commands.register('liquidNotify.resetPosition', () => {
       broadcastSse(session, 'reset-position', { at: session.now() })
